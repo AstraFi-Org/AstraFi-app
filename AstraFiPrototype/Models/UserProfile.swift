@@ -38,6 +38,21 @@ struct AstraUserProfile: Codable, Identifiable, Equatable {
         set { transferHistory = newValue }
     }
 
+    var hasFinancialData: Bool {
+        basicDetails.monthlyIncome > 0
+        || basicDetails.monthlyExpenses > 0
+        || basicDetails.emergencyFundAmount > 0
+        || !investments.isEmpty
+        || !loans.isEmpty
+        || !insurances.isEmpty
+        || !goals.isEmpty
+        || assets.totalAssets > 0
+        || liabilities.totalLiabilities > 0
+        || (cashflowData?.total ?? 0) > 0
+        || monthlyCashflowSnapshots.values.contains { $0.total > 0 }
+        || !monthlyHealthAssessments.isEmpty
+    }
+
     mutating func updateManualAdjustment(for type: AstraInvestmentType, targetAmount: Double) {
         let manualName = "Manual \(type.rawValue) Adjustment"
         let otherInvestments = investments.filter { $0.investmentType == type && $0.investmentName != manualName }

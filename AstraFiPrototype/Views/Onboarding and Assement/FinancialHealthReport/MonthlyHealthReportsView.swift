@@ -6,10 +6,8 @@ struct MonthlyHealthReportsView: View {
     @State private var showingAssessment = false
 
     private var reports: [AstraHealthAssessment] {
-        let savedReports = (appState.currentProfile?.monthlyHealthAssessments ?? [])
+        (appState.currentProfile?.monthlyHealthAssessments ?? [])
             .filter { (0...100).contains($0.score) }
-        let sourceReports = savedReports.isEmpty ? currentProfileReport.map { [$0] } ?? [] : savedReports
-        return sourceReports
             .sorted { $0.date > $1.date }
     }
 
@@ -19,24 +17,6 @@ struct MonthlyHealthReportsView: View {
 
     private var shouldShowMonthlyReminder: Bool {
         appState.shouldPresentMonthlyAssessmentOnLaunch()
-    }
-
-    private var currentProfileReport: AstraHealthAssessment? {
-        guard let profile = appState.currentProfile,
-              profile.financialHealthReport != nil else { return nil }
-
-        let insights = FinancialAssessmentInsights.build(profile: profile, data: nil)
-        let score = insights.overallScore.safeInt
-        let status = FinancialAssessmentInsights.statusTitle(for: score)
-        let keyInsights = insights.activeConcerns.map(\.title)
-
-        return AstraHealthAssessment(
-            date: Date(),
-            score: score,
-            status: status,
-            keyInsights: keyInsights.isEmpty ? ["Financial health looks stable based on your saved profile."] : keyInsights,
-            insights: insights
-        )
     }
 
     private var groupedByYear: [(String, [AstraHealthAssessment])] {
@@ -164,22 +144,13 @@ struct MonthlyHealthReportsView: View {
     }
 
     private var noAssessmentCard: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             Image(systemName: "chart.bar.doc.horizontal")
                 .font(.system(size: 52)).foregroundColor(.secondary.opacity(0.3))
             VStack(spacing: 8) {
                 Text("No Assessment Yet").font(.headline)
-                Text("Complete your financial health assessment to start tracking your monthly progress score.")
+                Text("You have not completed your assessment yet.")
                     .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
-            }
-            Button(action: { showingAssessment = true }) {
-                Label("Complete Assessment", systemImage: "arrow.right.circle.fill")
-                    .font(.headline).padding(.horizontal, 24).padding(.vertical, 12)
-                    .background(
-                        LinearGradient(colors: [Color(hex: "4F6AFF"), Color(hex: "8A3FFC")],
-                                       startPoint: .leading, endPoint: .trailing)
-                    )
-                    .foregroundColor(.white).cornerRadius(14)
             }
         }
         .frame(maxWidth: .infinity)

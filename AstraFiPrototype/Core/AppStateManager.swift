@@ -246,11 +246,6 @@ final class AppStateManager {
             otherLoanAmount: 0, otherDebtAmount: 0
         )
         
-        let report = AstraFinancialHealthReport(
-            netWorth: 0, savingsRate: 0, debtToIncomeRatio: 0,
-            investmentScore: 0, emergencyFundMonths: 0
-        )
-        
         self.currentProfile = AstraUserProfile(
             createdAt: createdAt,
             signUp: signUp,
@@ -261,7 +256,7 @@ final class AppStateManager {
             loans: [],
             insurances: [],
             goals: [],
-            financialHealthReport: report,
+            financialHealthReport: nil,
             cashflowData: nil,
             monthlyHealthAssessments: [],
             isSetuConnected: false
@@ -1121,10 +1116,16 @@ final class AppStateManager {
             try await supabase.auth.signOut(scope: .local)
             isAuthenticated = false
             isGuest = false
+            isAssessmentSkipped = false
             pendingGuestAssessment = nil
             
             showDashboard = false
             showPostAuthOnboarding = false
+            showPersonalizedHealthPlan = false
+            completedPlanActionIDs = []
+            tempName = ""
+            tempEmail = ""
+            tempPassword = ""
             currentProfile = nil
             savedPlans = []
         } catch {
@@ -1323,22 +1324,6 @@ final class AppStateManager {
         let totalLi = liabilities.totalLiabilities
         let netWorth = totalAs - totalLi
         
-        let savingsRate = incomeAfterTaxValue > 0 ? (((incomeAfterTaxValue - expensesValue) / incomeAfterTaxValue) * 100).safeFinite : 0
-        
-        let totalEMIs = profileLoans.reduce(0.0) { $0 + $1.calculatedEMI }
-        let dti = incomeValue > 0 ? (totalEMIs / incomeValue).safeFinite : 0
-        
-        let efMonths = expensesValue > 0 ? (emergencyValue / expensesValue).safeFinite : 0
-        let investmentScore = min(100, max(0, (savingsRate * 0.5) + (efMonths * 10))).safeInt
-        
-        let report = AstraFinancialHealthReport(
-            netWorth: netWorth,
-            savingsRate: savingsRate,
-            debtToIncomeRatio: dti,
-            investmentScore: investmentScore,
-            emergencyFundMonths: efMonths
-        )
-        
         let newInvestments = profileInvestments
         let newLoans = profileLoans
         let newInsurances = profileInsurances
@@ -1456,7 +1441,7 @@ final class AppStateManager {
                 loans: profileLoans,
                 insurances: profileInsurances,
                 goals: [],
-                financialHealthReport: report,
+                financialHealthReport: nil,
                 cashflowData: cf,
                 monthlyHealthAssessments: [],
                 isSetuConnected: false
@@ -1599,26 +1584,30 @@ final class AppStateManager {
         
         let efTarget = profile.basicDetails.monthlyIncome * 6.0
         let efMonths = efTarget > 0 ? ((profile.basicDetails.emergencyFundAmount / efTarget) * 6.0).safeFinite : 0
-        let currentInsights = FinancialAssessmentInsights.build(profile: profile, data: nil)
-        let healthScore = currentInsights.overallScore.safeInt
-        
-        profile.financialHealthReport = AstraFinancialHealthReport(
-            netWorth: netWorth,
-            savingsRate: savingsRate,
-            debtToIncomeRatio: dti,
-            investmentScore: healthScore,
-            emergencyFundMonths: efMonths
-        )
+        if profile.hasFinancialData {
+            let currentInsights = FinancialAssessmentInsights.build(profile: profile, data: nil)
+            let healthScore = currentInsights.overallScore.safeInt
 
-        let cal = Calendar.current
-        if let idx = profile.monthlyHealthAssessments.firstIndex(where: { cal.isDate($0.date, equalTo: Date(), toGranularity: .month) }) {
-            profile.monthlyHealthAssessments[idx].score = healthScore
-            profile.monthlyHealthAssessments[idx].status = FinancialAssessmentInsights.statusTitle(for: healthScore)
-            profile.monthlyHealthAssessments[idx].insights = currentInsights
-            let concerns = currentInsights.activeConcerns.map(\.title)
-            if !concerns.isEmpty {
-                profile.monthlyHealthAssessments[idx].keyInsights = concerns
+            profile.financialHealthReport = AstraFinancialHealthReport(
+                netWorth: netWorth,
+                savingsRate: savingsRate,
+                debtToIncomeRatio: dti,
+                investmentScore: healthScore,
+                emergencyFundMonths: efMonths
+            )
+
+            let cal = Calendar.current
+            if let idx = profile.monthlyHealthAssessments.firstIndex(where: { cal.isDate($0.date, equalTo: Date(), toGranularity: .month) }) {
+                profile.monthlyHealthAssessments[idx].score = healthScore
+                profile.monthlyHealthAssessments[idx].status = FinancialAssessmentInsights.statusTitle(for: healthScore)
+                profile.monthlyHealthAssessments[idx].insights = currentInsights
+                let concerns = currentInsights.activeConcerns.map(\.title)
+                if !concerns.isEmpty {
+                    profile.monthlyHealthAssessments[idx].keyInsights = concerns
+                }
             }
+        } else {
+            profile.financialHealthReport = nil
         }
         
         // Sync goal currentAmount with dynamic total and detect goal achievement
