@@ -1,13 +1,6 @@
 import SwiftUI
 import Charts
 
-private struct JourneyGoalNeed: Identifiable {
-    let id: UUID
-    let name: String
-    let date: Date
-    let monthlyNeed: Double
-}
-
 private struct JourneyPriorityItem: Identifiable {
     let id: UUID
     let name: String
@@ -72,7 +65,7 @@ private func parseFinancialAmount(_ rawValue: String) -> Double? {
 }
 
 struct PlanJourneyView: View {
-    private let journeyPhases: [FinancialPlanningPhase] = [.today, .future, .timeline, .impact, .simulation, .strategy, .actions]
+    private let journeyPhases: [FinancialPlanningPhase] = [.today, .future, .timeline, .impact, .strategy, .actions]
     @Environment(AppStateManager.self) private var appState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -81,8 +74,7 @@ struct PlanJourneyView: View {
 
     @State private var editedEvent: FinancialPlanningEvent?
     @State private var editingGoalDraft: FinancialPlanningGoalDraft?
-    @State private var throughYear: Int?
-    @State private var branchMonthlyContribution: Double?
+    @State private var selectedInvestmentBasket = 1
     @State private var hasStartedPlanning = false
     @State private var customGoalName = ""
     @State private var showPlanGoalSelection = false
@@ -114,7 +106,13 @@ struct PlanJourneyView: View {
 
     private var profile: AstraUserProfile? { appState.currentProfile }
     private var journey: FinancialPlanningJourney { profile?.planningJourney ?? FinancialPlanningJourney() }
-    private var phase: FinancialPlanningPhase { journey.currentPhase == .priorities ? .future : journey.currentPhase }
+    private var phase: FinancialPlanningPhase {
+        switch journey.currentPhase {
+        case .priorities: .future
+        case .simulation: .strategy
+        default: journey.currentPhase
+        }
+    }
     private var phaseIndex: Int { journeyPhases.firstIndex(of: phase) ?? 0 }
     private var phaseHeaderTitle: String {
         switch phase {
@@ -131,11 +129,6 @@ struct PlanJourneyView: View {
     private var position: FinancialPositionSummary { FinancialPlanningEngine.currentPosition(profile: profile) }
     private var unifiedContext: UnifiedFinancialContext { UnifiedFinancialContextEngine.build(profile: profile) }
     private var impacts: [FinancialEventImpact] { FinancialPlanningEngine.eventImpacts(profile: profile, journey: journey) }
-    private var previewJourney: FinancialPlanningJourney {
-        var copy = journey
-        if let branchMonthlyContribution { copy.monthlyInvestmentWhatIf = branchMonthlyContribution }
-        return copy
-    }
     private var goals: [AstraGoal] { profile?.goals ?? [] }
 
     private var hasExistingJourney: Bool {
@@ -2267,7 +2260,7 @@ struct PlanJourneyView: View {
         case .timeline: timelineContent
         case .impact: impactContent
         case .priorities: prioritiesContent
-        case .simulation: simulationContent
+        case .simulation: strategyContent
         case .strategy: strategyContent
         case .actions: actionsContent
         }
@@ -2543,54 +2536,6 @@ struct PlanJourneyView: View {
                         goalConfigurationCard(draft)
                     }
                 }
-            }
-
-            // Life Events Section
-            journeySection("Life Events to Explore", icon: "sparkles", tint: .purple) {
-                Text("Events alter future cash flow, income, or emergency needs.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                lifeEventSuggestions
-
-                if !journey.events.isEmpty {
-                    VStack(spacing: 8) {
-                        ForEach(journey.events) { event in
-                            HStack {
-                                Image(systemName: "calendar.badge.clock")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.purple)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(event.name).font(.subheadline.weight(.semibold))
-                                    Text(event.targetDate?.formatted(date: .abbreviated, time: .omitted) ?? "Date not specified")
-                                        .font(.caption2).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Edit") { editedEvent = event }
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.blue)
-                                Button {
-                                    var updated = journey
-                                    updated.events.removeAll { $0.id == event.id }
-                                    appState.updateFinancialPlanningJourney(updated)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                }
-                                .padding(.leading, 6)
-                            }
-                            .padding(10)
-                            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                }
-
-                Button { editedEvent = FinancialPlanningEvent(name: "") } label: {
-                    Label("Add custom life event", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .padding(.top, 4)
             }
 
             // Priority reordering section
@@ -3097,213 +3042,7 @@ struct PlanJourneyView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - STEP 5: Simulation / Stress test your plan
-    private var simulationContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // Dual Goal Concurrency Box
-            journeySection("Dual Goal Concurrency Check", icon: "arrow.triangle.merge", tint: .blue) {
-                Text("Assesses whether multiple goals maturing near each other can be funded comfortably with your surplus.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                let savedGoalNeeds = goals.filter { $0.targetDate > Date() }.map { goal in
-                    JourneyGoalNeed(id: goal.id, name: goal.goalName, date: goal.targetDate, monthlyNeed: estimatedMonthlyNeed(for: goal))
-                }
-                let savedNames = Set(goals.map { $0.goalName.lowercased() })
-                let draftGoalNeeds = journey.goalDrafts.compactMap { draft -> JourneyGoalNeed? in
-                    guard !savedNames.contains(draft.name.lowercased()), let date = draft.targetDate, date > Date(), let amount = draft.targetAmount else { return nil }
-                    let months = max(1, Calendar.current.dateComponents([.month], from: Date(), to: date).month ?? 1)
-                    return JourneyGoalNeed(id: draft.id, name: draft.name, date: date, monthlyNeed: max(0, amount) / Double(months))
-                }
-                let activeGoals = (savedGoalNeeds + draftGoalNeeds).sorted { $0.date < $1.date }
-
-                if activeGoals.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "calendar.badge.exclamationmark")
-                            .font(.title2)
-                            .foregroundStyle(.orange)
-                        Text("Add dated goals with target amounts to compare them.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(16)
-                } else {
-                    VStack(spacing: 8) {
-                        ForEach(Array(activeGoals.prefix(2)), id: \.id) { goal in
-                            HStack {
-                                Text("\(goal.name) (\(goal.date.formatted(date: .abbreviated, time: .omitted)))")
-                                    .font(.subheadline.weight(.medium))
-                                Spacer()
-                                Text("\(goal.monthlyNeed.toCurrency()) / mo")
-                                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                            }
-                        }
-                        Divider()
-                        let combined = activeGoals.prefix(2).reduce(0) { $0 + $1.monthlyNeed }
-                        HStack {
-                            Text("Combined Monthly Target")
-                                .font(.subheadline.weight(.bold))
-                            Spacer()
-                            Text("\(combined.toCurrency()) / mo")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-
-                        if let surplus = position.monthlySurplus {
-                            HStack {
-                                Text("Available Monthly Surplus")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(surplus.toCurrency())
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.green)
-                            }
-
-                            if combined > surplus {
-                                Label("Combined goal savings exceed recorded monthly surplus. Consider lengthening timelines or stepping up SIPs.", systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .padding(8)
-                                    .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-                            } else {
-                                Label("Comfortably funded within your monthly surplus capacity!", systemImage: "checkmark.seal.fill")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
-                                    .padding(8)
-                                    .background(Color.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Interactive What-If Monthly Contribution
-            journeySection("What-If? Investment Simulator", icon: "slider.horizontal.2.square", tint: .purple) {
-                Text("Explore a separate contribution scenario. It will not change your original plan unless you save it as a named branch.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack {
-                    Text("Current Recorded SIP:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(position.monthlyInvestmentContribution?.toCurrency() ?? "₹41,653")
-                        .font(.subheadline.weight(.bold))
-                }
-
-                // Quick Bump Buttons
-                HStack(spacing: 8) {
-                    bumpContributionChip("+₹5,000", 5_000)
-                    bumpContributionChip("+₹10,000", 10_000)
-                    bumpContributionChip("+₹20,000", 20_000)
-                }
-
-                HStack(spacing: 8) {
-                    GoalDraftAmountField(
-                        amount: branchMonthlyContribution,
-                        placeholder: "Enter monthly scenario amount · e.g. 50000"
-                    ) { amount in
-                        branchMonthlyContribution = amount
-                    }
-                }
-            }
-
-            // Projection Horizon
-            if let year = throughYear, let rows = FinancialPlanningEngine.projection(profile: profile, journey: previewJourney, throughYear: year) {
-                journeySection("Hypothetical Projection to \(year)", icon: "chart.line.uptrend.xyaxis", tint: .green) {
-                    ForEach(rows.prefix(4)) { row in
-                        HStack {
-                            Text("Year \(row.year)")
-                                .font(.subheadline.weight(.bold))
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("Scenario: \(row.investmentBalance?.toCurrency() ?? "—")")
-                                    .font(.caption.weight(.semibold)).foregroundStyle(.blue)
-                                Text("Current path: \(row.currentPathInvestmentBalance?.toCurrency() ?? "—")")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    if let amount = branchMonthlyContribution,
-                       let branch = UnifiedFinancialContextEngine.makeContributionBranch(
-                            profile: profile, journey: journey, monthlyContribution: amount, throughYear: year
-                       ) {
-                        Button {
-                            var updated = journey
-                            updated.scenarioBranches.append(branch)
-                            appState.updateFinancialPlanningJourney(updated)
-                        } label: {
-                            Label("Save this as a separate scenario", systemImage: "square.stack.3d.up.fill")
-                                .font(.subheadline.weight(.bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.auraIndigo)
-                    }
-                }
-            } else if let latestYear = latestPlanningYear {
-                journeySection("Simulation Horizon", icon: "hourglass", tint: .indigo) {
-                    Text("Select a future year to preview capital projections:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Picker("Simulate through", selection: $throughYear) {
-                        Text("Choose a Horizon Year").tag(Int?.none)
-                        ForEach(Calendar.current.component(.year, from: Date()) + 1...latestYear, id: \.self) { yr in
-                            Text("Through \(yr)").tag(Optional(yr))
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .tint(.blue)
-                }
-            }
-
-            if !journey.scenarioBranches.isEmpty {
-                journeySection("Saved scenario branches", icon: "square.stack.3d.up.fill", tint: .indigo) {
-                    Text("Each branch keeps the profile values and assumptions from when it was saved. It is a simulation only; it does not execute a contribution.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(journey.scenarioBranches) { branch in
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(branch.name).font(.subheadline.weight(.bold))
-                            Text("₹\(Int(branch.baselineMonthlyContribution).formatted())/mo → ₹\(Int(branch.scenarioMonthlyContribution).formatted())/mo through \(branch.horizonYear)")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Text("Projected investment balance: \(branch.baselineEndingInvestments.toCurrency()) → \(branch.scenarioEndingInvestments.toCurrency())")
-                                .font(.caption.weight(.semibold)).foregroundStyle(.blue)
-                            Text("Saved with income \(branch.monthlyIncomeAtSave.toCurrency())/mo, expenses \(branch.monthlyExpensesAtSave.toCurrency())/mo, and \(branch.assumptions.source) assumptions.")
-                                .font(.caption2).foregroundStyle(.secondary)
-                            Text("Starting investments: \(branch.startingInvestmentsAtSave.toCurrency()) · reserve: \(branch.reserveAtSave.toCurrency()) · saved goals/events: \(branch.goalsAtSave.count)/\(branch.plannedEventsAtSave.count)")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Color.indigo.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                }
-            }
-        }
-    }
-
-    private func bumpContributionChip(_ label: String, _ addAmount: Double) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            let base = branchMonthlyContribution ?? position.monthlyInvestmentContribution ?? 41_653
-            branchMonthlyContribution = base + addAmount
-        } label: {
-            Text(label)
-                .font(.caption2.weight(.bold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.purple.opacity(0.1), in: Capsule())
-                .foregroundStyle(.purple)
-        }
-    }
-
-    // MARK: - STEP 6: Strategy / Build your financial strategy
+    // MARK: - STEP 5: Strategy / Build your financial strategy
     private var strategyContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             // Blueprint Card
@@ -3360,81 +3099,70 @@ struct PlanJourneyView: View {
 
             // Asset Allocation Strategy Buckets
             journeySection("Recommended Investment Buckets", icon: "square.grid.3x3.fill", tint: .indigo) {
-                strategyBucketCard("Short-Term Horizon (< 3 Yrs)", "Liquid Funds, Arbitrage, High-Yield FDs", "Capital Safety & Liquidity", .blue)
-                strategyBucketCard("Medium-Term Horizon (3-7 Yrs)", "Balanced Advantage, Multi-Asset, Large Cap", "Stable Growth with Cushion", .purple)
-                strategyBucketCard("Long-Term Horizon (7+ Yrs)", "Flexi-cap, Mid-cap, Small-cap Equities", "Max Wealth Compounding", .green)
-            }
+                Text("Choose a basket to see its illustrative annual growth range. Actual returns vary and are not guaranteed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
-            // Strategy Links
-            journeySection("Deep-Dive Strategy Tools", icon: "sparkles", tint: .blue) {
-                strategyActionLink("Start Planning a Specific Goal", "Run calculator & model SIP", "chart.pie.fill", .blue) {
-                    GoalSelectionView(reviewJourneyFirst: false)
-                }
-                strategyActionLink("Review Financial Health Readiness", "Audit reserves & insurance safety net", "heart.text.square.fill", .green) {
-                    FinancialDecisionCenterView()
-                }
-                strategyActionLink("Explore Stock & Fund Intelligence", "AI insights & mutual fund facts", "chart.line.uptrend.xyaxis", .purple) {
-                    InvestmentIntelligenceView()
-                }
-                strategyActionLink("Review Health Action Roadmap", "Personalized improvement checklist", "checklist", .orange) {
-                    PersonalizedHealthPlanView()
+                let baskets: [(title: String, instruments: String, purpose: String, rate: String, tint: Color)] = [
+                    ("Short-Term Horizon (< 3 Yrs)", "Liquid Funds, Arbitrage, High-Yield FDs", "Capital Safety & Liquidity", "5–7% p.a.", .blue),
+                    ("Medium-Term Horizon (3–7 Yrs)", "Balanced Advantage, Multi-Asset, Large Cap", "Stable Growth with Cushion", "8–10% p.a.", .purple),
+                    ("Long-Term Horizon (7+ Yrs)", "Flexi-cap, Mid-cap, Small-cap Equities", "Long-Term Growth", "10–12% p.a.", .green)
+                ]
+                ForEach(baskets.indices, id: \.self) { index in
+                    Button {
+                        selectedInvestmentBasket = index
+                    } label: {
+                        strategyBucketCard(
+                            baskets[index].title,
+                            baskets[index].instruments,
+                            baskets[index].purpose,
+                            baskets[index].rate,
+                            baskets[index].tint,
+                            isSelected: selectedInvestmentBasket == index
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedInvestmentBasket == index ? .isSelected : [])
                 }
             }
         }
     }
 
-    private func strategyBucketCard(_ title: String, _ instruments: String, _ purpose: String, _ tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func strategyBucketCard(_ title: String, _ instruments: String, _ purpose: String, _ rate: String, _ tint: Color, isSelected: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(title)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)
                 Spacer()
-                Text(purpose)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(tint)
+                }
             }
             Text(instruments)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
+            HStack {
+                Text(purpose)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Expected growth: \(rate)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func strategyActionLink<Destination: View>(_ title: String, _ subtitle: String, _ icon: String, _ tint: Color, destination: () -> Destination) -> some View {
-        NavigationLink(destination: destination) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(tint.opacity(0.12))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: icon)
-                        .foregroundStyle(tint)
-                        .font(.system(size: 16, weight: .bold))
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.vertical, 4)
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isSelected ? tint.opacity(0.55) : .clear, lineWidth: 1.5)
         }
     }
 
-    // MARK: - STEP 7: Actions / Master Multi-Goal Timeline Plan
+    // MARK: - STEP 6: Actions / Master Multi-Goal Timeline Plan
     private var actionsContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             // Master Plan Executive Banner
@@ -5376,18 +5104,6 @@ struct PlanJourneyView: View {
         appState.updateFinancialPlanningJourney(updated)
     }
 
-    private var latestPlanningYear: Int? {
-        let years = goals.map { Calendar.current.component(.year, from: $0.targetDate) }
-            + journey.events.compactMap { $0.targetDate.map { Calendar.current.component(.year, from: $0) } }
-            + journey.goalDrafts.compactMap { $0.targetDate.map { Calendar.current.component(.year, from: $0) } }
-        guard let year = years.max(), year > Calendar.current.component(.year, from: Date()) else { return nil }
-        return year
-    }
-
-    private func estimatedMonthlyNeed(for goal: AstraGoal) -> Double {
-        let months = max(1, Calendar.current.dateComponents([.month], from: Date(), to: goal.targetDate).month ?? 1)
-        return max(0, goal.targetAmount - goal.currentAmount) / Double(months)
-    }
 }
 
 private struct GoalDraftAmountField: View {
