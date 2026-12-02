@@ -633,10 +633,16 @@ struct Plan1DetailView: View {
                     // Table Content
                     VStack(spacing: 0) {
                         ForEach(activeResult.assets) { asset in
-                            InvestmentTableRow(asset: asset,
-                                               invested: "₹\(formatL_Detail(asset.monthlyInvestment))",
-                                               expected: "₹\(formatL_Detail(asset.expectedValue))")
-                                .padding(.horizontal, 12)
+                            NavigationLink {
+                                AllocationFundIntelligenceView(asset: asset, historicalYears: 10)
+                            } label: {
+                                InvestmentTableRow(asset: asset,
+                                                   invested: "₹\(formatL_Detail(asset.monthlyInvestment))",
+                                                   expected: "₹\(formatL_Detail(asset.expectedValue))")
+                                    .padding(.horizontal, 12)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                             
                             if asset.id != activeResult.assets.last?.id {
                                 Divider().padding(.horizontal, 16)

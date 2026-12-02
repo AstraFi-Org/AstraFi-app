@@ -267,6 +267,18 @@ struct GoalDetailView: View {
         goal?.isProtectionModeEnabled == true || goal?.status == .protection
     }
 
+    private var queuedUntilGoal: ActiveGoalPlan? {
+        guard let masterPlan = appState.currentProfile?.masterFinancialPlan,
+              masterPlan.planningMode == "Priority First",
+              let index = masterPlan.activeGoals.firstIndex(where: { $0.id == goalID }),
+              index > 0 else { return nil }
+        return masterPlan.activeGoals.prefix(index).first { earlierGoal in
+            let trackerTarget = appState.currentProfile?.goals.first(where: { $0.id == earlierGoal.id })?.targetAmount
+                ?? earlierGoal.inflationCorpus
+            return appState.totalCollected(for: earlierGoal.id) < trackerTarget
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
@@ -277,6 +289,9 @@ struct GoalDetailView: View {
                     protectionModeCard
                 }
                 heroCard
+                if let queuedGoal = queuedUntilGoal {
+                    queuedGoalCard(until: queuedGoal)
+                }
                 progressChartCard
                 savingsContributionCard
                 sipContributionCard
@@ -336,6 +351,24 @@ struct GoalDetailView: View {
             Text("Are you sure you want to remove this goal?")
         }
         .background(AppTheme.appBackground(for: colorScheme))
+    }
+
+    private func queuedGoalCard(until earlierGoal: ActiveGoalPlan) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "lock.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Goal queued")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text("Planned contributions for \(goalName) are held until \(earlierGoal.name) reaches its target. This goal will unlock automatically when the priority goal is complete.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var goalPlanningCard: some View {

@@ -135,8 +135,8 @@ final class AMFIService {
         return await MainActor.run { service.getScheme(by: code) }
     }
 
-    func navHistory(schemeCode: String) async -> [InvestmentChartPoint] {
-        let start = Calendar.current.date(byAdding: .year, value: -1, to: Date())
+    func navHistory(schemeCode: String, years: Int = 1) async -> [InvestmentChartPoint] {
+        let start = Calendar.current.date(byAdding: .year, value: -max(1, years), to: Date())
         let history = await service.fetchHistoricalGraphData(schemeCode: schemeCode, startDate: start)
         return history.compactMap { point in
             guard let nav = Double(point.nav), let date = Self.navDateFormatter.date(from: point.date) else { return nil }
@@ -634,8 +634,14 @@ final class SearchService {
     nonisolated static func fundCategory(for name: String) -> String {
         let lower = name.lowercased()
         if lower.contains("small") { return "Small Cap" }
+        if lower.contains("large") && lower.contains("mid") { return "Large & Mid Cap" }
         if lower.contains("mid") { return "Mid Cap" }
+        if lower.contains("multi") { return "Multi Cap" }
         if lower.contains("flexi") { return "Flexi Cap" }
+        if lower.contains("liquid") || lower.contains("overnight") { return "Liquid / Overnight" }
+        if lower.contains("arbitrage") { return "Arbitrage" }
+        if lower.contains("corporate bond") { return "Corporate Bond" }
+        if lower.contains("debt") || lower.contains("bond") { return "Debt" }
         if lower.contains("index") || lower.contains("nifty") || lower.contains("sensex") { return "Index Fund" }
         if lower.contains("gold") { return "Gold Fund" }
         if lower.contains("large") { return "Large Cap" }

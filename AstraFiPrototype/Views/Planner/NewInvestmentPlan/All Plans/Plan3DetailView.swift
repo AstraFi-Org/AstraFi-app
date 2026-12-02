@@ -16,7 +16,7 @@ struct Plan3DetailView: View {
     @State private var selectedScenario: String = "Moderate"
     @State private var investmentMode: String = "Lumpsum"
     @State private var lumpsumPhases: Int = 5
-    @State private var isEMIDeductionOn: Bool = true
+    @State private var isEMIDeductionOn: Bool = false
     @State private var showingSaveAlert = false
     @State private var alertMessage = ""
     @State private var showAssumptionsAlert = false
@@ -168,7 +168,7 @@ struct Plan3DetailView: View {
         .alert("Plan Assumptions", isPresented: $showAssumptionsAlert) {
             Button("Got It", role: .cancel) { }
         } message: {
-            Text("This projection replays weighted monthly benchmark returns from the selected historical period. It is reproducible, but it is still educational and future returns can differ.")
+            Text("The selected historical period sets a compounded annual benchmark-proxy rate for this illustration. It does not replay the exact order of past market returns, and future results can differ.")
         }
         .sheet(isPresented: $showingAllAssetsInfo) {
             AllAssetsInfoSheet(assets: planAssets, selectedHistoricalYears: historicalPeriodYears)
@@ -374,7 +374,7 @@ struct Plan3DetailView: View {
                 HStack(spacing: 4) {
                     Text("Asset Category").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                     Text("Allocation").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary).frame(width: 70, alignment: .trailing)
-                    Text("Growth (\(historicalPeriodYears)Y)").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary).frame(width: 80, alignment: .trailing)
+                    Text("Proxy CAGR (\(historicalPeriodYears)Y)").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary).frame(width: 80, alignment: .trailing)
                     Text("Risk").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary).frame(width: 50, alignment: .trailing)
                 }
                 .padding(.horizontal, 16)
@@ -384,15 +384,21 @@ struct Plan3DetailView: View {
                 // Table Content
                 VStack(spacing: 0) {
                     ForEach(planAssets) { asset in
-                        let growthVal = asset.historicalGrowth(years: historicalPeriodYears)
-                        InvestmentTableRow(
-                            asset: asset,
-                            invested: "₹\(formatL(asset.monthlyInvestment))",
-                            expected: "₹\(formatL(asset.expectedValue))",
-                            growthText: "+\(String(format: "%.1f", growthVal))%",
-                            sourceURL: asset.sourceURL
-                        )
-                        .padding(.horizontal, 12)
+                        let growthVal = InvestmentPlannerEngine.historicalProxyCAGR(for: asset.name, years: historicalPeriodYears)
+                        NavigationLink {
+                            AllocationFundIntelligenceView(asset: asset, historicalYears: historicalPeriodYears)
+                        } label: {
+                            InvestmentTableRow(
+                                asset: asset,
+                                invested: "₹\(formatL(asset.monthlyInvestment))",
+                                expected: "₹\(formatL(asset.expectedValue))",
+                                growthText: "~\(String(format: "%.1f", growthVal))%",
+                                sourceURL: nil
+                            )
+                            .padding(.horizontal, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         
                         if asset.id != planAssets.last?.id {
                             Divider().padding(.horizontal, 16)
@@ -400,25 +406,18 @@ struct Plan3DetailView: View {
                     }
                     Divider()
                     
-                    // Authentic Benchmark Source Attribution
+                    // Clarify the benchmark proxy and link the category row to actual fund NAV data.
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.seal.fill")
                             .foregroundColor(.blue)
                             .font(.system(size: 11))
-                        Text("Authentic \(historicalPeriodYears)Y CAGR benchmark returns.")
+                        Text("Illustrative \(historicalPeriodYears)Y benchmark proxy; tap a category for matched fund NAV returns.")
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
                         Spacer()
-                        Link(destination: URL(string: "https://www.nseindia.com")!) {
-                            HStack(spacing: 2) {
-                                Text("Source: NSE & AMFI")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(.blue)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 8, weight: .semibold))
-                                    .foregroundColor(.blue)
-                            }
-                        }
+                        Text("Based on selected proxy period")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
@@ -516,7 +515,7 @@ struct Plan3DetailView: View {
                 Text("Educational stress test only. Borrowing to invest can amplify losses and EMI pressure; actual results may be materially different.")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Text("Monthly values use weighted historical benchmark returns, not fixed monthly profit assumptions.")
+                Text("Monthly values use the selected period’s compounded annual benchmark-proxy rate, applied evenly for illustration.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -794,6 +793,22 @@ struct Plan3DetailView: View {
                         .foregroundColor(.blue)
                 }
             }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Monthly Cash-out from Savings")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Text("₹\(Int(isEMIDeductionOn ? 0 : monthlyEMI).formatted())")
+                        .font(.title3)
+                        .fontWeight(.bold)
+                        .foregroundColor(isEMIDeductionOn ? .green : .primary)
+                    Text(isEMIDeductionOn ? "EMI paid from investment returns" : "EMI paid manually from monthly savings")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+            }
             
             Divider()
             
@@ -903,7 +918,7 @@ struct Plan3DetailView: View {
                 Text("Monthly Performance")
                     .font(.title2)
                     .fontWeight(.bold)
-                Text("Returns replay weighted \(historicalPeriodYears)-year historical benchmark months.")
+                Text("Returns use a compounded annual benchmark-proxy rate from the selected \(historicalPeriodYears)-year period.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -1374,6 +1389,195 @@ struct StrategyOptionButton: View {
             .cornerRadius(12)
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(isSelected ? Color.blue : Color.clear, lineWidth: 1))
         }
+    }
+}
+
+private struct AllocationFundHistory: Identifiable {
+    let asset: InvestmentSummaryAsset
+    let annualizedReturn: Double?
+    var id: String { asset.id }
+}
+
+struct AllocationFundIntelligenceView: View {
+    let asset: PortfolioAsset
+    let historicalYears: Int
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var fundHistory: [AllocationFundHistory] = []
+    @State private var isLoading = true
+
+    private var availableReturns: [Double] {
+        fundHistory.compactMap(\.annualizedReturn)
+    }
+
+    private var averageReturn: Double? {
+        guard !availableReturns.isEmpty else { return nil }
+        return availableReturns.reduce(0, +) / Double(availableReturns.count)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(asset.name)
+                        .font(.title2.weight(.bold))
+                    Text("AMFI funds in this allocation category")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Average historical return (\(historicalYears)Y)")
+                        .font(.subheadline.weight(.semibold))
+                    if let averageReturn {
+                        Text("\(averageReturn, specifier: "%.1f")% p.a.")
+                            .font(.largeTitle.weight(.bold))
+                            .foregroundStyle(averageReturn >= 0 ? .green : .red)
+                        Text("Simple average of the matched funds’ annualized NAV returns.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if isLoading {
+                        ProgressView("Loading AMFI NAV history…")
+                    } else {
+                        Text("A full \(historicalYears)-year NAV history was not available for the matched funds.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Related funds in Investment Intelligence")
+                        .font(.headline)
+                    if fundHistory.isEmpty && !isLoading {
+                        Text("No related schemes were found in the current AMFI list. Allocation examples are illustrative, not recommendations.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(fundHistory) { entry in
+                        NavigationLink {
+                            InvestmentIntelligenceDetailView(asset: entry.asset)
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(entry.asset.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(entry.asset.symbol)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if let rate = entry.annualizedReturn {
+                                    Text("\(rate, specifier: "%.1f")% p.a.")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(rate >= 0 ? .green : .red)
+                                } else {
+                                    Text("Insufficient history")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if isLoading && !fundHistory.isEmpty {
+                        ProgressView("Loading remaining fund history…")
+                            .font(.caption)
+                    }
+                }
+                .padding(16)
+                .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                Text("AMFI scheme names are matched by category. Where available, the return is calculated from NAV history over the selected period. Historical results do not predict future returns.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+            .padding(16)
+        }
+        .background(AppTheme.appBackground(for: colorScheme))
+        .navigationTitle("Allocation Funds")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: "\(asset.id)-\(historicalYears)") { await loadHistory() }
+    }
+
+    @MainActor
+    private func loadHistory() async {
+        isLoading = true
+        fundHistory = []
+        let service = AMFIService.shared
+        let schemes = await service.schemes()
+        var exactExamples: [MFScheme] = []
+        for example in asset.fundExamples {
+            let key = normalizedFundName(example)
+            guard key.count >= 6 else { continue }
+            let exampleMatches = schemes.filter { scheme in
+                let candidate = normalizedFundName(scheme.name)
+                return candidate.contains(key) || key.contains(candidate)
+            }
+            for match in exampleMatches where !exactExamples.contains(where: { $0.schemeCode == match.schemeCode }) {
+                exactExamples.append(match)
+            }
+        }
+
+        let categoryKeywords = relatedCategoryKeywords
+        let relatedSchemes = schemes.filter { scheme in
+            let category = SearchService.fundAsset(from: scheme).sector.lowercased()
+            return categoryKeywords.contains { category.contains($0) }
+        }
+        var allMatches = exactExamples
+        for scheme in relatedSchemes where !allMatches.contains(where: { $0.schemeCode == scheme.schemeCode }) {
+            allMatches.append(scheme)
+        }
+
+        for scheme in allMatches {
+            var annualizedReturn: Double?
+            if exactExamples.contains(where: { $0.schemeCode == scheme.schemeCode }) {
+                let points = (await service.navHistory(schemeCode: scheme.schemeCode, years: historicalYears))
+                    .sorted { $0.date < $1.date }
+                if let first = points.first, let last = points.last, first.value > 0, last.value > 0 {
+                    let elapsedYears = last.date.timeIntervalSince(first.date) / (365.25 * 24 * 60 * 60)
+                    if elapsedYears >= Double(historicalYears) * 0.9 {
+                        annualizedReturn = (pow(last.value / first.value, 1 / elapsedYears) - 1) * 100
+                    }
+                }
+            }
+            let fundAsset = SearchService.fundAsset(from: scheme)
+            fundHistory.append(AllocationFundHistory(asset: fundAsset, annualizedReturn: annualizedReturn))
+        }
+        isLoading = false
+    }
+
+    private func normalizedFundName(_ value: String) -> String {
+        let ignored: Set<String> = ["fund", "mutual", "direct", "growth", "plan", "regular", "option", "idcw"]
+        return value.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .filter { !ignored.contains(String($0)) }
+            .joined()
+    }
+
+    private var relatedCategoryKeywords: [String] {
+        let text = (asset.name + " " + asset.fundExamples.joined(separator: " ")).lowercased()
+        if text.contains("small cap") || text.contains("small-cap") { return ["small cap"] }
+        if text.contains("large & mid") || text.contains("large and mid") { return ["large & mid cap"] }
+        if text.contains("mid cap") || text.contains("mid-cap") { return ["mid cap"] }
+        if text.contains("multi cap") || text.contains("multi-cap") { return ["multi cap"] }
+        if text.contains("flexi cap") || text.contains("flexi-cap") { return ["flexi cap"] }
+        if text.contains("large cap") || text.contains("large-cap") || text.contains("bluechip") { return ["large cap", "index fund"] }
+        if text.contains("liquid") || text.contains("overnight") { return ["liquid", "overnight"] }
+        if text.contains("arbitrage") { return ["arbitrage"] }
+        if text.contains("corporate bond") { return ["corporate bond"] }
+        if text.contains("debt") || text.contains("bond") { return ["debt", "corporate bond"] }
+        if text.contains("index") || text.contains("nifty") { return ["index fund"] }
+        return []
     }
 }
 

@@ -26,6 +26,7 @@ private struct CalculatedGoalPlan: Identifiable {
     let targetDate: Date
     let yearsFromNow: Int
     let baseAmount: Double
+    let inflationRate: Double
     let inflationAdjustedAmount: Double
     let monthlySIP: Double
     let assetAllocation: String
@@ -35,9 +36,68 @@ private struct CalculatedGoalPlan: Identifiable {
 }
 
 private enum GoalExecutionMode: String, CaseIterable, Identifiable {
-    case sequential = "Sequential"
-    case activateAll = "Activate All"
+    case splitSurplus = "Split Surplus"
+    case priorityFirst = "Priority First"
     var id: String { rawValue }
+}
+
+private enum FundingScheduleInterval: String, CaseIterable, Identifiable {
+    case monthly = "Monthly"
+    case yearly = "Yearly"
+    var id: String { rawValue }
+}
+
+private struct GoalFundingAllocation: Identifiable {
+    let goalID: UUID
+    let goalName: String
+    let amount: Double
+    let required: Double
+    let status: String
+    var id: UUID { goalID }
+}
+
+private struct GoalFundingMonth: Identifiable {
+    let month: Int
+    let date: Date
+    let income: Double
+    let expenses: Double
+    let availableSurplus: Double
+    let remainingSurplus: Double
+    let allocations: [GoalFundingAllocation]
+    var id: Int { month }
+}
+
+private struct GoalFundingProjection {
+    let months: [GoalFundingMonth]
+    let completionMonths: [UUID: Int]
+}
+
+private struct FundingScheduleDisplayRow: Identifiable {
+    let id: String
+    let period: String
+    let date: Date
+    let income: Double
+    let expenses: Double
+    let availableSurplus: Double
+    let monthsCovered: Int
+    let incomeStepUpNote: String?
+    let allocations: [GoalFundingAllocation]
+}
+
+private struct JourneyInvestmentPaceForecast {
+    let linkedInvested: Double
+    let linkedCurrentValue: Double
+    let expectedAnnualRate: Double
+    let actualAnnualRate: Double?
+    let expectedValueAtTargetDate: Double
+    let actualValueAtTargetDate: Double?
+    let expectedCompletionDate: Date?
+    let actualCompletionDate: Date?
+
+    var completionDifferenceDays: Int? {
+        guard let expectedCompletionDate, let actualCompletionDate else { return nil }
+        return Calendar.current.dateComponents([.day], from: actualCompletionDate, to: expectedCompletionDate).day
+    }
 }
 
 private func parseFinancialAmount(_ rawValue: String) -> Double? {
@@ -65,7 +125,7 @@ private func parseFinancialAmount(_ rawValue: String) -> Double? {
 }
 
 struct PlanJourneyView: View {
-    private let journeyPhases: [FinancialPlanningPhase] = [.today, .future, .timeline, .impact, .strategy, .actions]
+    private let journeyPhases: [FinancialPlanningPhase] = [.today, .future, .timeline, .impact, .actions]
     @Environment(AppStateManager.self) private var appState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -89,7 +149,9 @@ struct PlanJourneyView: View {
     @State private var showSimulationSheet = false
     @State private var selectedSimulationPlan: Int = 1
     // Goal strategy mode & simulation/customization
-    @State private var executionMode: GoalExecutionMode = .sequential
+    @State private var executionMode: GoalExecutionMode = .priorityFirst
+    @State private var isFundingScheduleExpanded = false
+    @State private var fundingScheduleInterval: FundingScheduleInterval = .monthly
     @State private var simulatingGoalID: UUID? = nil
     @State private var selectedGoalPlanOption: Int = 0
     @State private var customizingGoalCategory: CalculatedGoalPlan? = nil
@@ -109,7 +171,7 @@ struct PlanJourneyView: View {
     private var phase: FinancialPlanningPhase {
         switch journey.currentPhase {
         case .priorities: .future
-        case .simulation: .strategy
+        case .simulation, .strategy: .actions
         default: journey.currentPhase
         }
     }
@@ -121,8 +183,7 @@ struct PlanJourneyView: View {
         case .timeline: "Timeline"
         case .impact: "Assumptions"
         case .priorities: "Priorities"
-        case .simulation: "Simulation"
-        case .strategy: "Financial strategy"
+        case .simulation, .strategy: "Master plan"
         case .actions: "Master plan"
         }
     }
@@ -223,7 +284,7 @@ struct PlanJourneyView: View {
     // MARK: - Multi-Goal Mathematical Plan Calculations
     private var calculatedGoalPlans: [CalculatedGoalPlan] {
         let defaultInflation = journey.assumptions.inflationRate ?? 0.06
-        let generalReturn = journey.assumptions.investmentReturnRate ?? 0.11
+        let basketReturn = selectedBasketAnnualReturn
 
         return orderedGoalDrafts.compactMap { draft in
             guard let targetDate = draft.targetDate, let baseCost = draft.targetAmount else { return nil }
@@ -256,11 +317,7 @@ struct PlanJourneyView: View {
                 return baseCost * pow(1 + goalInflation, Double(years))
             }()
 
-            let returnRate: Double = {
-                if years < 3 { return 0.07 }
-                else if years < 7 { return 0.10 }
-                else { return generalReturn }
-            }()
+            let returnRate = basketReturn
 
             let monthlyRate = returnRate / 12.0
             let months = Double(years * 12)
@@ -291,6 +348,7 @@ struct PlanJourneyView: View {
                 targetDate: actualTargetDate,
                 yearsFromNow: years,
                 baseAmount: baseCost,
+                inflationRate: goalInflation,
                 inflationAdjustedAmount: futureTarget,
                 monthlySIP: sip,
                 assetAllocation: allocation,
@@ -329,7 +387,32 @@ struct PlanJourneyView: View {
     }
 
     private var totalMonthlySIPNeeded: Double {
-        calculatedGoalPlans.reduce(0) { $0 + $1.monthlySIP }
+        calculatedGoalPlans.reduce(0) { $0 + selectedMonthlyCommitment(for: $1) }
+    }
+
+    private func selectedMonthlyCommitment(for plan: CalculatedGoalPlan) -> Double {
+        switch chosenPlanIndex[plan.id] ?? 0 {
+        case 1:
+            let fullPlan = InvestmentPlannerEngine.generateFullPlan(input: makeInputModel(for: plan), profile: profile)
+            return fullPlan.plan2?.totalMonthlyCommitment ?? plan.monthlySIP
+        case 2:
+            let fullPlan = InvestmentPlannerEngine.generateFullPlan(input: makeInputModel(for: plan), profile: profile)
+            return fullPlan.plan3?.monthlyEMI ?? plan.monthlySIP
+        default:
+            if let saved = savedPlanInputsByGoal[plan.id]?.amount,
+               let amount = Double(saved.replacingOccurrences(of: ",", with: "")), amount.isFinite, amount > 0 {
+                return amount
+            }
+            return plan.monthlySIP
+        }
+    }
+
+    private var allGoalPlansSelected: Bool {
+        !calculatedGoalPlans.isEmpty && calculatedGoalPlans.allSatisfy { chosenPlanIndex[$0.id] != nil }
+    }
+
+    private var selectedPlanShortfall: Double {
+        max(0, totalMonthlySIPNeeded - availableMonthlyCapacity)
     }
 
     private var totalWealthProjected: Double {
@@ -345,6 +428,21 @@ struct PlanJourneyView: View {
             return capacityBreakdown.availableMonthlyPlanningCapacity
         }
         return position.monthlySurplus ?? 43_000
+    }
+
+    private var selectedBasketAnnualReturn: Double {
+        switch selectedInvestmentBasket {
+        case 0: 0.06
+        case 2: 0.11
+        default: 0.09
+        }
+    }
+
+    private func selectInvestmentBasket(_ index: Int) {
+        selectedInvestmentBasket = min(2, max(0, index))
+        var updatedJourney = journey
+        updatedJourney.assumptions.investmentReturnRate = selectedBasketAnnualReturn
+        appState.updateFinancialPlanningJourney(updatedJourney)
     }
 
     private struct PriorityStartProjection {
@@ -371,14 +469,7 @@ struct PlanJourneyView: View {
         var monthsActive: [UUID: Int] = [:]
         var balances: [UUID: Double] = [:]
         let commitments = Dictionary(uniqueKeysWithValues: plans.map { plan in
-            let selected = chosenPlanIndex[plan.id] ?? 0
-            guard selected != 0 else {
-                let savedSIP = savedPlanInputsByGoal[plan.id].flatMap { Double($0.amount.replacingOccurrences(of: ",", with: "")) }
-                return (plan.id, savedSIP ?? plan.monthlySIP)
-            }
-            let full = InvestmentPlannerEngine.generateFullPlan(input: makeInputModel(for: plan), profile: profile)
-            let amount = selected == 1 ? (full.plan2?.monthlyEMI ?? plan.monthlySIP) : (full.plan3?.monthlyEMI ?? plan.monthlySIP)
-            return (plan.id, amount)
+            (plan.id, selectedMonthlyCommitment(for: plan))
         })
 
         func capacity(at month: Int) -> Double {
@@ -404,17 +495,19 @@ struct PlanJourneyView: View {
             // Advance active goals and finish SIP goals when their projected corpus is met.
             for plan in plans where active.contains(plan.id) && !completed.contains(plan.id) {
                 let selected = chosenPlanIndex[plan.id] ?? 0
-                monthsActive[plan.id, default: 0] += 1
                 let amount = commitments[plan.id] ?? plan.monthlySIP
                 if selected == 0 {
-                    let years = max(0, monthsActive[plan.id, default: 0] / 12)
-                    let rate = (years < 3 ? 0.07 : (years < 7 ? 0.10 : (journey.assumptions.investmentReturnRate ?? 0.11))) / 12
-                    let contribution = min(remaining, amount)
+                    monthsActive[plan.id, default: 0] += 1
+                    let rate = selectedBasketAnnualReturn / 12
+                    let steppedCommitment = amount * pow(1 + max(-0.99, incomeGrowth), Double(month / 12))
+                    let contribution = executionMode == .priorityFirst ? remaining : min(remaining, steppedCommitment)
                     remaining -= contribution
                     balances[plan.id, default: 0] = balances[plan.id, default: 0] * (1 + rate) + contribution
                     if balances[plan.id, default: 0] >= plan.inflationAdjustedAmount { completed.insert(plan.id) }
                 } else {
+                    guard remaining >= amount else { continue }
                     remaining = max(0, remaining - amount)
+                    monthsActive[plan.id, default: 0] += 1
                     let duration = max(1, plan.yearsFromNow) * 12
                     if monthsActive[plan.id, default: 0] >= duration { completed.insert(plan.id) }
                 }
@@ -432,6 +525,20 @@ struct PlanJourneyView: View {
                     yearlySurpluses: yearlySurpluses(startingAt: month, commitments: plannedCommitment)
                 )
                 active.append(plan.id)
+                if executionMode == .splitSurplus {
+                    var leftover = max(0, free - plannedCommitment)
+                    for nextPlan in plans.dropFirst() {
+                        let nextCommitment = commitments[nextPlan.id] ?? nextPlan.monthlySIP
+                        starts[nextPlan.id] = PriorityStartProjection(
+                            startYear: Calendar.current.component(.year, from: today),
+                            monthlySurplusAtStart: max(0, leftover - nextCommitment),
+                            reason: "Starts now with remaining surplus",
+                            yearlySurpluses: yearlySurpluses(startingAt: month, commitments: plannedCommitment + nextCommitment)
+                        )
+                        active.append(nextPlan.id)
+                        leftover = max(0, leftover - nextCommitment)
+                    }
+                }
                 continue
             }
 
@@ -440,7 +547,7 @@ struct PlanJourneyView: View {
             let previousFinished = completed.contains(previous.id)
             let activeCommitments = plans.filter { active.contains($0.id) && !completed.contains($0.id) }.reduce(0) { $0 + (commitments[$1.id] ?? $1.monthlySIP) }
             let nextCommitment = commitments[next.id] ?? next.monthlySIP
-            guard previousFinished || free >= activeCommitments + nextCommitment else { continue }
+            if executionMode == .priorityFirst { guard previousFinished else { continue } }
 
             let surplusAfterStart = max(0, free - activeCommitments - nextCommitment)
             let year = Calendar.current.component(.year, from: today) + month / 12
@@ -460,7 +567,7 @@ struct PlanJourneyView: View {
         MultiGoalOptimizer.optimize(
             goals: orderedGoalDrafts,
             availableMonthlyCapacity: availableMonthlyCapacity,
-            mode: executionMode == .sequential ? "Sequential" : "Activate All"
+            mode: executionMode == .priorityFirst ? "Sequential" : "Activate All"
         )
     }
 
@@ -501,10 +608,7 @@ struct PlanJourneyView: View {
         )
         input.baseGoalCost = plan.baseAmount
         if let draft = journey.goalDrafts.first(where: { $0.id == plan.id }) {
-            input.inflationRate = draft.customInflationRate ?? (
-                draft.planVariant.flatMap { weddingScaleInflation(for: $0) ?? vehicleTypeInflation(for: $0) ?? homePropertyInflation(for: $0) }
-                ?? (journey.assumptions.inflationRate ?? 0.06)
-            )
+            input.inflationRate = plan.inflationRate
             input.customInflationRate = draft.customInflationRate
             input.customTargetCorpus = draft.customTargetCorpus
         }
@@ -538,12 +642,12 @@ struct PlanJourneyView: View {
             let chosenIdx = chosenPlanIndex[plan.id]
             let isFirst = index == 0
 
-            if executionMode == .sequential {
+            if executionMode == .priorityFirst {
                 if isFirst, let idx = chosenIdx, idx == 1 { // Plan 2: Traditional Loan
                     let input = makeInputModel(for: plan)
                     let full = InvestmentPlannerEngine.generateFullPlan(input: input, profile: profile)
-                    let emi = full.plan2?.monthlyEMI ?? plan.monthlySIP
-                    let allocated = min(remainingCapacity, emi)
+                    let emi = full.plan2?.totalMonthlyCommitment ?? plan.monthlySIP
+                    let allocated = remainingCapacity >= emi ? emi : 0
                     remainingCapacity = max(0, remainingCapacity - allocated)
                     allocations[plan.id] = EffectiveGoalAllocation(
                         id: plan.id,
@@ -558,7 +662,7 @@ struct PlanJourneyView: View {
                     let input = makeInputModel(for: plan)
                     let full = InvestmentPlannerEngine.generateFullPlan(input: input, profile: profile)
                     let emi = full.plan3?.monthlyEMI ?? plan.monthlySIP
-                    let allocated = min(remainingCapacity, emi)
+                    let allocated = remainingCapacity >= emi ? emi : 0
                     remainingCapacity = max(0, remainingCapacity - allocated)
                     allocations[plan.id] = EffectiveGoalAllocation(
                         id: plan.id,
@@ -572,7 +676,7 @@ struct PlanJourneyView: View {
                 } else { // Plan 1 or Default SIP
                     let needed = savedPlanInputsByGoal[plan.id].flatMap { Double($0.amount.replacingOccurrences(of: ",", with: "")) } ?? plan.monthlySIP
                     if isFirst {
-                        let allocated = min(remainingCapacity, needed)
+                        let allocated = remainingCapacity
                         remainingCapacity = max(0, remainingCapacity - allocated)
                         allocations[plan.id] = EffectiveGoalAllocation(
                             id: plan.id,
@@ -602,17 +706,19 @@ struct PlanJourneyView: View {
                     }
                 }
             } else {
-                // Activate All mode
-                let baseAlloc = multiGoalOptimization.allocations.first(where: { $0.id == plan.id })
-                let allocated = baseAlloc?.allocatedMonthlyCapacity ?? 0
-                let deficit = baseAlloc?.monthlyDeficit ?? 0
+                // Priority ordered partial allocation: the first plan receives its
+                // requirement, then any remaining capacity flows to later plans.
+                let needed = selectedMonthlyCommitment(for: plan)
+                let allocated = min(remainingCapacity, needed)
+                let deficit = max(0, needed - allocated)
+                remainingCapacity = max(0, remainingCapacity - allocated)
                 allocations[plan.id] = EffectiveGoalAllocation(
                     id: plan.id,
                     allocatedMonthlyCapacity: allocated,
-                    monthlyCommitment: plan.monthlySIP,
+                    monthlyCommitment: needed,
                     isLoan: false,
                     isDualTrackUnlocked: false,
-                    statusTitle: "Every Month Allocation: \(allocated.toCurrency()) / mo (Active Concurrently)",
+                    statusTitle: "Split Surplus: \(allocated.toCurrency()) / mo allocated",
                     statusDescription: deficit > 0 ? "Monthly Gap: \(deficit.toCurrency()) / mo" : "Fully funded"
                 )
             }
@@ -646,6 +752,10 @@ struct PlanJourneyView: View {
             }
         }
         .background(AppTheme.appBackground(for: colorScheme).ignoresSafeArea())
+        .onAppear {
+            let savedReturn = journey.assumptions.investmentReturnRate ?? 0.09
+            selectedInvestmentBasket = savedReturn <= 0.07 ? 0 : (savedReturn >= 0.11 ? 2 : 1)
+        }
         .navigationTitle(hasStartedPlanning ? phaseHeaderTitle : "Financial Journey")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
@@ -859,10 +969,6 @@ struct PlanJourneyView: View {
                     HStack(spacing: 8) {
                         Text(phase == .actions ? "Save Priority Plan" : phase == .today ? "Continue to Goals" : "Continue")
                             .font(.headline.weight(.semibold))
-                        if phase == .actions {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 16, weight: .bold))
-                        }
                     }
                     .frame(height: 52)
                     .frame(maxWidth: .infinity)
@@ -923,12 +1029,10 @@ struct PlanJourneyView: View {
 
                     VStack(alignment: .leading, spacing: 12) {
                         journeyOutlineRow("01", "Where you stand today", "heart.text.square.fill", .green)
-                        journeyOutlineRow("02", "What you want to achieve", "target", .blue)
+                        journeyOutlineRow("02", "Choose the goals you want to achieve", "target", .blue)
                         journeyOutlineRow("03", "Build your future timeline", "calendar", .purple)
-                        journeyOutlineRow("04", "Future financial assumptions", "slider.horizontal.3", .orange)
-                        journeyOutlineRow("05", "Stress test your plan", "chart.line.uptrend.xyaxis", .pink)
-                        journeyOutlineRow("06", "Build your financial strategy", "chart.pie.fill", .indigo)
-                        journeyOutlineRow("07", "Your personalized action plan", "checklist", .teal)
+                        journeyOutlineRow("04", "Review assumptions and stress-test your plan", "chart.line.uptrend.xyaxis", .pink)
+                        journeyOutlineRow("05", "Your personalized action plan", "checklist", .teal)
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -949,7 +1053,6 @@ struct PlanJourneyView: View {
                         HStack {
                             Text("Start Planning")
                                 .font(.headline.weight(.semibold))
-                            Image(systemName: "arrow.right")
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 54)
@@ -1036,12 +1139,7 @@ struct PlanJourneyView: View {
 
             let targetDate = draft.targetDate ?? matchedAstraGoal?.targetDate ?? Calendar.current.date(byAdding: .year, value: 3, to: Date())!
             let targetAmount = max(100_000, draft.targetAmount ?? matchedAstraGoal?.targetAmount ?? 1_000_000)
-            let savedAmount: Double = {
-                if let matched = matchedAstraGoal, (matched.currentAmount + matched.manualSavingsContribution) > 0 {
-                    return matched.currentAmount + matched.manualSavingsContribution
-                }
-                return draft.savedAmount ?? 0
-            }()
+            let savedAmount = matchedAstraGoal.map { appState.totalCollected(for: $0.id) } ?? (draft.savedAmount ?? 0)
 
             let calcPlan = calculatedGoalPlans.first { $0.id == draft.id }
             let sip = calcPlan?.monthlySIP ?? calculateRequiredSIP(targetAmount: targetAmount, targetDate: targetDate)
@@ -1066,7 +1164,7 @@ struct PlanJourneyView: View {
             seenNames.insert(key)
             seenIDs.insert(goal.id)
 
-            let savedAmount = goal.currentAmount + goal.manualSavingsContribution
+            let savedAmount = appState.totalCollected(for: goal.id)
             let sip = calculateRequiredSIP(targetAmount: goal.targetAmount, targetDate: goal.targetDate)
 
             result.append(DisplayableJourneyGoal(
@@ -1152,6 +1250,117 @@ struct PlanJourneyView: View {
 
     private var journeyTotalMonthlySIP: Double {
         displayableGoals.reduce(0) { $0 + $1.monthlySIP }
+    }
+
+    private func investmentPaceForecast(for goal: DisplayableJourneyGoal) -> JourneyInvestmentPaceForecast {
+        let linked = appState.investments(for: goal.id).filter { $0.status != .withdrawn }
+        let linkedInvested = linked.reduce(0.0) { $0 + $1.totalInvestedAmount }
+        let linkedValue = linked.reduce(0.0) { $0 + $1.currentValue }
+        let matureInvestments = linked.filter { $0.tenureInYears >= 0.5 && $0.totalInvestedAmount > 0 }
+        let matureWeight = matureInvestments.reduce(0.0) { $0 + $1.totalInvestedAmount }
+        let actualRate: Double? = matureWeight > 0
+            ? matureInvestments.reduce(0.0) { $0 + $1.expectedAnnualRate * $1.totalInvestedAmount } / matureWeight
+            : nil
+        let expectedRate = max(-0.99, selectedBasketAnnualReturn)
+        let targetCorpus = calculatedGoalPlans.first(where: { $0.id == goal.id })?.inflationAdjustedAmount ?? goal.targetAmount
+        let inflationRate = calculatedGoalPlans.first(where: { $0.id == goal.id })?.inflationRate
+            ?? goal.draftGoal?.customInflationRate
+            ?? journey.assumptions.inflationRate
+            ?? 0.06
+        let incomeGrowth = max(-0.99, journey.assumptions.incomeGrowthRate ?? 0.05)
+        let linkedSIP = linked.filter { $0.mode == .sip }.reduce(0.0) { $0 + $1.investmentAmount }
+        let monthlyContribution = linkedSIP > 0 ? linkedSIP : goal.monthlySIP
+        let monthsToTargetDate = max(0, Calendar.current.dateComponents([.month], from: Date(), to: goal.targetDate).month ?? 0)
+        let expectedValue = projectedGoalValue(
+            startingBalance: goal.currentSaved,
+            monthlyContribution: monthlyContribution,
+            annualReturn: expectedRate,
+            incomeGrowth: incomeGrowth,
+            months: monthsToTargetDate
+        )
+        let actualValue = actualRate.map {
+            projectedGoalValue(
+                startingBalance: goal.currentSaved,
+                monthlyContribution: monthlyContribution,
+                annualReturn: $0,
+                incomeGrowth: incomeGrowth,
+                months: monthsToTargetDate
+            )
+        }
+        let expectedDate = projectedGoalCompletionDate(
+            goal: goal,
+            startingBalance: goal.currentSaved,
+            monthlyContribution: monthlyContribution,
+            annualReturn: expectedRate,
+            incomeGrowth: incomeGrowth,
+            targetCorpus: targetCorpus,
+            inflationRate: inflationRate
+        )
+        let actualDate = actualRate.flatMap {
+            projectedGoalCompletionDate(
+                goal: goal,
+                startingBalance: goal.currentSaved,
+                monthlyContribution: monthlyContribution,
+                annualReturn: $0,
+                incomeGrowth: incomeGrowth,
+                targetCorpus: targetCorpus,
+                inflationRate: inflationRate
+            )
+        }
+        return JourneyInvestmentPaceForecast(
+            linkedInvested: linkedInvested,
+            linkedCurrentValue: linkedValue,
+            expectedAnnualRate: expectedRate,
+            actualAnnualRate: actualRate,
+            expectedValueAtTargetDate: expectedValue,
+            actualValueAtTargetDate: actualValue,
+            expectedCompletionDate: expectedDate,
+            actualCompletionDate: actualDate
+        )
+    }
+
+    private func projectedGoalValue(
+        startingBalance: Double,
+        monthlyContribution: Double,
+        annualReturn: Double,
+        incomeGrowth: Double,
+        months: Int
+    ) -> Double {
+        guard months > 0 else { return max(0, startingBalance) }
+        let monthlyRate = pow(max(0.01, 1 + annualReturn), 1.0 / 12.0) - 1
+        var balance = max(0, startingBalance)
+        for month in 1...months {
+            let steppedContribution = max(0, monthlyContribution) * pow(1 + incomeGrowth, Double((month - 1) / 12))
+            balance = max(0, balance * (1 + monthlyRate) + steppedContribution)
+        }
+        return balance.isFinite ? balance : 0
+    }
+
+    private func projectedGoalCompletionDate(
+        goal: DisplayableJourneyGoal,
+        startingBalance: Double,
+        monthlyContribution: Double,
+        annualReturn: Double,
+        incomeGrowth: Double,
+        targetCorpus: Double,
+        inflationRate: Double
+    ) -> Date? {
+        let today = Date()
+        let targetMonths = max(0, Calendar.current.dateComponents([.month], from: today, to: goal.targetDate).month ?? 0)
+        var balance = max(0, startingBalance)
+        let monthlyRate = pow(max(0.01, 1 + annualReturn), 1.0 / 12.0) - 1
+        if balance >= targetCorpus { return today }
+
+        for month in 1...1_200 {
+            let steppedContribution = max(0, monthlyContribution) * pow(1 + incomeGrowth, Double((month - 1) / 12))
+            balance = max(0, balance * (1 + monthlyRate) + steppedContribution)
+            let delayYears = Double(max(0, month - targetMonths)) / 12
+            let requiredTarget = targetCorpus * pow(1 + inflationRate, delayYears)
+            if balance >= requiredTarget {
+                return Calendar.current.date(byAdding: .month, value: month, to: today)
+            }
+        }
+        return nil
     }
 
     private var journeyProgressRatio: Double {
@@ -1715,6 +1924,8 @@ struct PlanJourneyView: View {
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
 
+                journeyInvestmentPaceCard(for: goal)
+
                 // Shared Funding Window Warning
                 if !sameYearGoals.isEmpty {
                     HStack(spacing: 5) {
@@ -1739,6 +1950,90 @@ struct PlanJourneyView: View {
             .shadow(color: Color.black.opacity(0.02), radius: 6, x: 0, y: 2)
             .padding(.bottom, isLast ? 0 : 16)
         }
+    }
+
+    private func journeyInvestmentPaceCard(for goal: DisplayableJourneyGoal) -> some View {
+        let forecast = investmentPaceForecast(for: goal)
+        return VStack(alignment: .leading, spacing: 7) {
+            Label("Investment pace", systemImage: "chart.line.uptrend.xyaxis")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.accentColor)
+
+            if forecast.linkedInvested > 0 || forecast.linkedCurrentValue > 0 {
+                HStack {
+                    Text("Linked investments")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(forecast.linkedInvested.toCurrency()) invested → \(forecast.linkedCurrentValue.toCurrency()) now")
+                        .fontWeight(.semibold)
+                }
+                .font(.system(size: 10))
+            } else {
+                Text("No linked investment yet; the estimates below use the planned monthly contribution.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Text("Expected value by target date (\(Int(forecast.expectedAnnualRate * 100))%/yr)")
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                Text(forecast.expectedValueAtTargetDate.toCurrency(compact: true))
+                    .fontWeight(.bold)
+                    .foregroundStyle(Color.accentColor)
+            }
+            .font(.system(size: 10))
+
+            if let actualRate = forecast.actualAnnualRate {
+                HStack {
+                    Text("Current fund pace (annualized)")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(actualRate * 100, specifier: "%.1f")%/yr")
+                        .fontWeight(.semibold)
+                }
+                .font(.system(size: 10))
+
+                if let actualValue = forecast.actualValueAtTargetDate {
+                    HStack {
+                        Text("Value by target date at current pace")
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 6)
+                        Text(actualValue.toCurrency(compact: true))
+                            .fontWeight(.bold)
+                    }
+                    .font(.system(size: 10))
+                }
+
+                if let difference = forecast.completionDifferenceDays {
+                    let paceText = difference > 0
+                        ? "About \(difference) days earlier than expected"
+                        : difference < 0
+                            ? "About \(abs(difference)) days later than expected"
+                            : "On the expected completion pace"
+                    Text(paceText)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(difference >= 0 ? Color.green : Color.orange)
+                }
+            } else if !appState.investments(for: goal.id).isEmpty {
+                Text("Fund pace comparison will be available after 6 months of linked performance data.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let expectedDate = forecast.expectedCompletionDate {
+                Text("Expected completion: \(expectedDate.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.primary)
+            } else {
+                Text("At the current contribution pace, the target is not reached within 100 years.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var emptyTimelinePlaceholder: some View {
@@ -2260,8 +2555,7 @@ struct PlanJourneyView: View {
         case .timeline: timelineContent
         case .impact: impactContent
         case .priorities: prioritiesContent
-        case .simulation: strategyContent
-        case .strategy: strategyContent
+        case .simulation, .strategy: actionsContent
         case .actions: actionsContent
         }
     }
@@ -2609,7 +2903,7 @@ struct PlanJourneyView: View {
     }
 
     private func goalConfigurationCard(_ draft: FinancialPlanningGoalDraft) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 8) {
                     Image(systemName: goalIcon(for: draft.category))
@@ -3042,90 +3336,79 @@ struct PlanJourneyView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - STEP 5: Strategy / Build your financial strategy
-    private var strategyContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // Blueprint Card
-            ZStack {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(LinearGradient(colors: [Color.blue.opacity(0.12), Color.indigo.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Color.blue.opacity(0.15), lineWidth: 1)
-                    }
+    private var investmentBucketPickerSection: some View {
+        journeySection("Investment Types: A Quick Guide", icon: "square.grid.3x3.fill", tint: .indigo) {
+            Text("Learn the investment terms used in the suggested allocations. Risk and access differ by investment type, and returns are not guaranteed.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Image(systemName: "chart.pie.fill")
-                            .foregroundStyle(Color.accentColor)
-                        Text("Executive Financial Blueprint")
-                            .font(.headline.weight(.bold))
-                        Spacer()
-                    }
-
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Monthly Capacity")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text(position.monthlySurplus?.toCurrency() ?? "₹43,000")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-
-                        Divider().frame(height: 36)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Active Goals")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("\(orderedGoalDrafts.count + goals.count)")
-                                .font(.title3.weight(.bold))
-                        }
-
-                        Divider().frame(height: 36)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Life Events")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("\(journey.events.count)")
-                                .font(.title3.weight(.bold))
-                        }
-                    }
+            let baskets: [(title: String, instruments: String, purpose: String, rate: String, tint: Color)] = [
+                ("Short-Term Horizon (< 3 Yrs)", "Liquid Funds, Arbitrage, High-Yield FDs", "Capital Safety & Liquidity", "5–7% p.a.", .blue),
+                ("Medium-Term Horizon (3–7 Yrs)", "Balanced Advantage, Multi-Asset, Large Cap", "Stable Growth with Cushion", "8–10% p.a.", .purple),
+                ("Long-Term Horizon (7+ Yrs)", "Flexi-cap, Mid-cap, Small-cap Equities", "Long-Term Growth", "10–12% p.a.", .green)
+            ]
+            ForEach(baskets.indices, id: \.self) { index in
+                Button {
+                    selectInvestmentBasket(index)
+                } label: {
+                    strategyBucketCard(
+                        baskets[index].title,
+                        baskets[index].instruments,
+                        baskets[index].purpose,
+                        baskets[index].rate,
+                        baskets[index].tint,
+                        isSelected: selectedInvestmentBasket == index
+                    )
                 }
-                .padding(16)
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selectedInvestmentBasket == index ? .isSelected : [])
             }
 
-            // Asset Allocation Strategy Buckets
-            journeySection("Recommended Investment Buckets", icon: "square.grid.3x3.fill", tint: .indigo) {
-                Text("Choose a basket to see its illustrative annual growth range. Actual returns vary and are not guaranteed.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            selectedBasketLearningDetails
+        }
+    }
 
-                let baskets: [(title: String, instruments: String, purpose: String, rate: String, tint: Color)] = [
-                    ("Short-Term Horizon (< 3 Yrs)", "Liquid Funds, Arbitrage, High-Yield FDs", "Capital Safety & Liquidity", "5–7% p.a.", .blue),
-                    ("Medium-Term Horizon (3–7 Yrs)", "Balanced Advantage, Multi-Asset, Large Cap", "Stable Growth with Cushion", "8–10% p.a.", .purple),
-                    ("Long-Term Horizon (7+ Yrs)", "Flexi-cap, Mid-cap, Small-cap Equities", "Long-Term Growth", "10–12% p.a.", .green)
-                ]
-                ForEach(baskets.indices, id: \.self) { index in
-                    Button {
-                        selectedInvestmentBasket = index
-                    } label: {
-                        strategyBucketCard(
-                            baskets[index].title,
-                            baskets[index].instruments,
-                            baskets[index].purpose,
-                            baskets[index].rate,
-                            baskets[index].tint,
-                            isSelected: selectedInvestmentBasket == index
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedInvestmentBasket == index ? .isSelected : [])
-                }
+    private var selectedBasketLearningDetails: some View {
+        let descriptions: [(String, String)]
+        switch selectedInvestmentBasket {
+        case 0:
+            descriptions = [
+                ("Liquid funds", "Short-term debt funds designed for easier access and relatively lower volatility. Returns can vary."),
+                ("Arbitrage funds", "Seek to benefit from cash-versus-futures price differences. Returns vary and are not guaranteed."),
+                ("High-yield fixed deposits", "Bank deposits with a stated interest rate and term. Check premature-withdrawal rules and deposit insurance limits.")
+            ]
+        case 1:
+            descriptions = [
+                ("Balanced advantage funds", "Adjust equity and debt exposure as market conditions change. Their value can rise or fall."),
+                ("Multi-asset funds", "Spread investments across asset types such as shares, bonds, and gold. Diversification does not remove risk."),
+                ("Large-cap funds", "Invest mainly in larger, established companies. Share prices still fluctuate with the market.")
+            ]
+        default:
+            descriptions = [
+                ("Flexi-cap funds", "Can invest across large, medium, and smaller companies, subject to the fund’s mandate."),
+                ("Mid-cap funds", "Focus on medium-sized companies, which can have higher price swings than large companies."),
+                ("Small-cap funds", "Focus on smaller companies and can be more volatile and less liquid, especially over short periods.")
+            ]
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("\(["Short-term", "Medium-term", "Long-term"][selectedInvestmentBasket]) investment types")
+                .font(.subheadline.weight(.bold))
+            ForEach(descriptions, id: \.0) { item in
+                investmentTermDefinition(item.0, item.1)
             }
         }
+        .padding(.top, 4)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private func investmentTermDefinition(_ title: String, _ explanation: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Text(explanation).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func strategyBucketCard(_ title: String, _ instruments: String, _ purpose: String, _ rate: String, _ tint: Color, isSelected: Bool) -> some View {
@@ -3162,508 +3445,572 @@ struct PlanJourneyView: View {
         }
     }
 
+    private var projectedMonthlySurplusIn14Years: Double {
+        let current = capacityBreakdown
+        guard current.monthlyIncome > 0 else { return availableMonthlyCapacity }
+        let incomeGrowth = max(-0.99, journey.assumptions.incomeGrowthRate ?? 0.05)
+        let expenseGrowth = max(-0.99, journey.assumptions.expenseGrowthRate ?? 0.04)
+        let safetyReserve = max(0, current.grossMonthlySurplus - availableMonthlyCapacity)
+        let futureIncome = current.monthlyIncome * pow(1 + incomeGrowth, 14)
+        let futureExpenses = current.monthlyExpenses * pow(1 + expenseGrowth, 14)
+        return max(0, futureIncome - futureExpenses - current.existingDebtEMIs - current.insuranceCommitments - safetyReserve)
+    }
+
+    private var monthlySurplusProjectionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Monthly Surplus", systemImage: "banknote.fill")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(Color.accentColor)
+
+            HStack(alignment: .firstTextBaseline) {
+                Text(availableMonthlyCapacity.toCurrency())
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text("per month today")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            Divider().opacity(0.5)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("In 14 years")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("≈ \(projectedMonthlySurplusIn14Years.toCurrency()) / mo")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.green)
+            }
+            Text("Estimated using your \(Int((journey.assumptions.incomeGrowthRate ?? 0.05) * 100))% annual income growth and \(Int((journey.assumptions.expenseGrowthRate ?? 0.04) * 100))% expense growth assumptions.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        }
+    }
+
     // MARK: - STEP 6: Actions / Master Multi-Goal Timeline Plan
     private var actionsContent: some View {
         VStack(alignment: .leading, spacing: 18) {
-            // Master Plan Executive Banner
-            ZStack {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.blue.opacity(0.15), Color.purple.opacity(0.10)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Color.blue.opacity(0.2), lineWidth: 1)
-                    }
+            monthlySurplusProjectionCard
 
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Image(systemName: "chart.line.uptrend.xyaxis.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                        Text("Master Timeline Execution Plan")
-                            .font(.headline.weight(.bold))
-                        Spacer()
-                        Text("\(calculatedGoalPlans.count) Goals Active")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    }
+            // Funding strategy and selected goal requirements
+            VStack(alignment: .leading, spacing: 14) {
+                goalTimelineColumns
+                goalFundingStrategyCard
+            }
+            investmentBucketPickerSection
+        }
+    }
 
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Total Monthly SIP Needed")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text(totalMonthlySIPNeeded.toCurrency() + " / mo")
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(Color.accentColor)
-                        }
+    private var goalFundingStrategyCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Choose how to fund your goals")
+                .font(.headline.weight(.bold))
 
-                        Divider().frame(height: 36)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Available Monthly Surplus")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text(availableMonthlyCapacity.toCurrency())
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(Color.green)
-                        }
-                    }
-
-                    // Surplus coverage status bar
-                    let surplus = availableMonthlyCapacity
-                    let coverageRatio = totalMonthlySIPNeeded > 0 ? min(1.5, surplus / totalMonthlySIPNeeded) : 1.0
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(coverageRatio >= 1.0 ? "Surplus Coverage: 100% Fully Funded" : "Surplus Coverage: \(Int(coverageRatio * 100))% Funded")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(coverageRatio >= 1.0 ? Color.green : Color.orange)
-                            Spacer()
-                            Text(coverageRatio >= 1.0 ? "Comfortable Margin" : "10% Step-Up Recommended")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        ProgressView(value: min(1.0, coverageRatio), total: 1.0)
-                            .tint(coverageRatio >= 1.0 ? .green : .orange)
-                            .scaleEffect(y: 0.8)
-                    }
-
-                    // Strategic Waterfall Breakdown of ₹43k Surplus
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Color.accentColor)
-                            Text("Strategic Surplus Allocation (Priority Order)")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.primary)
-                        }
-
-                        if let topGoal = calculatedGoalPlans.first {
-                            let allocated = min(surplus, topGoal.monthlySIP)
-                            let gap = max(0, topGoal.monthlySIP - allocated)
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text("Top Focus: Fulfill **\(topGoal.name)** First")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(Color.accentColor)
-                                    Spacer()
-                                    Text("Timeline: \(topGoal.yearsFromNow) yrs")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                HStack {
-                                    Text("Dedicated from Surplus:")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text("\(allocated.toCurrency()) / mo (100% Focused)")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(Color.green)
-                                }
-
-                                if gap > 0 {
-                                    HStack {
-                                        Text("Balance required for target:")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text("+\(gap.toCurrency()) / mo via bonuses & 11% salary raise")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                            }
-                            .padding(10)
-                            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-
-                            if calculatedGoalPlans.count > 1 {
-                                let otherGoals = calculatedGoalPlans.dropFirst()
-                                HStack(alignment: .top, spacing: 6) {
-                                    Image(systemName: "arrow.turn.down.right")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Text("Next Milestones (\(otherGoals.count)): \(otherGoals.map(\.name).joined(separator: ", ")) inherit the full surplus once \(topGoal.name) finishes (or in Month 15 under accelerated simulation).")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 2)
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("Total Projected Wealth Across Horizons:")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(totalWealthProjected.toCurrency())
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.purple)
-                    }
-                }
-                .padding(16)
+            if !allGoalPlansSelected {
+                Text("Choose a plan for each goal.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else if selectedPlanShortfall > 0 {
+                Label("You can’t start both plans at their full monthly amounts today. Your selected plans need \(totalMonthlySIPNeeded.toCurrency())/mo, but your available surplus is \(availableMonthlyCapacity.toCurrency())/mo — a gap of \(selectedPlanShortfall.toCurrency())/mo.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            } else {
+                Label("Your surplus covers all selected monthly commitments.", systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.green)
             }
 
-            // Strategy Mode Selector & All Goals
-            VStack(alignment: .leading, spacing: 14) {
-                // Strategy Mode Selector (Sequential Focus vs Activate All)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Execution Strategy:")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
+            if allGoalPlansSelected, calculatedGoalPlans.count > 1 {
+                fundingStrategyOption(
+                    mode: .splitSurplus,
+                    title: "Start the first goal and invest the remainder in the next",
+                    detail: splitFundingDescription,
+                    completion: completionSummary(for: .splitSurplus)
+                )
+                fundingStrategyOption(
+                    mode: .priorityFirst,
+                    title: "Finish the first goal before starting the next",
+                    detail: "Put the full available surplus toward \(calculatedGoalPlans[0].name). The next goal stays queued until this goal completes.",
+                    completion: completionSummary(for: .priorityFirst)
+                )
+                fundingScheduleSection
+            }
 
-                    HStack(spacing: 8) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                executionMode = .sequential
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "1.circle.fill")
-                                Text("Priority First")
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(executionMode == .sequential ? Color.accentColor : Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                            .foregroundStyle(executionMode == .sequential ? .white : .primary)
-                        }
+            Text("Estimates use your entered income growth (\(Int((journey.assumptions.incomeGrowthRate ?? 0.05) * 100))%/yr), expense growth (\(Int((journey.assumptions.expenseGrowthRate ?? 0.04) * 100))%/yr), and goal assumptions. Actual results may differ.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18))
+    }
 
-                    }
+    private var splitFundingDescription: String {
+        guard calculatedGoalPlans.count > 1 else { return "" }
+        let first = calculatedGoalPlans[0]
+        let second = calculatedGoalPlans[1]
+        let firstRequired = selectedMonthlyCommitment(for: first)
+        let secondRequired = selectedMonthlyCommitment(for: second)
+        let firstIsLoan = [1, 2].contains(chosenPlanIndex[first.id] ?? 0)
+        let secondIsLoan = [1, 2].contains(chosenPlanIndex[second.id] ?? 0)
+        let firstAmount = firstIsLoan && availableMonthlyCapacity < firstRequired
+            ? 0
+            : min(availableMonthlyCapacity, firstRequired)
+        let remainder = max(0, availableMonthlyCapacity - firstAmount)
+        let secondAmount = secondIsLoan && remainder < secondRequired
+            ? 0
+            : min(remainder, secondRequired)
+        let firstDetail = firstAmount > 0
+            ? "Start \(first.name) with \(firstAmount.toCurrency())/mo"
+            : "Wait to start \(first.name) until its full EMI of \(firstRequired.toCurrency())/mo is affordable"
+        let secondDetail = secondAmount > 0
+            ? "then put up to \(secondAmount.toCurrency())/mo toward \(second.name)"
+            : "then queue \(second.name) until its full EMI of \(secondRequired.toCurrency())/mo is affordable"
+        return "\(firstDetail), \(secondDetail). When \(first.name) completes, its full allocation flows to \(second.name)."
+    }
 
-                    // Explanatory Banner
-                    if executionMode == .sequential {
-                        if let firstGoal = calculatedGoalPlans.first {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
-                                    .font(.caption)
-                                Text("Goals follow priority order. Income grows \(Int((journey.assumptions.incomeGrowthRate ?? 0.05) * 100))% and expenses \(Int((journey.assumptions.expenseGrowthRate ?? 0.04) * 100))% per year. The next goal starts when its payment fits alongside active EMIs, or when the previous SIP goal is complete.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineSpacing(2)
-                            }
-                            .padding(10)
-                            .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
+    private func fundingStrategyOption(mode: GoalExecutionMode, title: String, detail: String, completion: String) -> some View {
+        let selected = executionMode == mode
+        return Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                executionMode = mode
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    Text(title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
                 }
-                .padding(14)
-                .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(completion)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .background(selected ? Color.accentColor.opacity(0.08) : Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(selected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1.5)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-                HStack {
-                    Image(systemName: "calendar.badge.clock")
-                        .foregroundStyle(Color.accentColor)
-                    Text("All Goals Across Your Timeline")
-                        .font(.headline.weight(.bold))
-                    Spacer()
+    private func completionSummary(for mode: GoalExecutionMode) -> String {
+        let projection = fundingProjection(for: mode)
+        return calculatedGoalPlans.prefix(2).map { plan in
+            guard let months = projection.completionMonths[plan.id],
+                  let date = Calendar.current.date(byAdding: .month, value: months, to: Date()) else {
+                let selectedPlan = chosenPlanIndex[plan.id] ?? 0
+                return selectedPlan == 1 || selectedPlan == 2
+                    ? "\(plan.name): selected EMI is not affordable within the projection"
+                    : "\(plan.name): target is not reached within the 100-year projection"
+            }
+            return "\(plan.name): estimated \(date.formatted(date: .abbreviated, time: .omitted))"
+        }.joined(separator: " · ")
+    }
+
+    private func fundingProjection(for mode: GoalExecutionMode) -> GoalFundingProjection {
+        let plans = calculatedGoalPlans
+        guard !plans.isEmpty else { return GoalFundingProjection(months: [], completionMonths: [:]) }
+
+        let current = capacityBreakdown
+        let baseCapacity = availableMonthlyCapacity
+        let safetyReserve = max(0, current.grossMonthlySurplus - baseCapacity)
+        let incomeGrowth = max(-0.99, journey.assumptions.incomeGrowthRate ?? 0.05)
+        let expenseGrowth = max(-0.99, journey.assumptions.expenseGrowthRate ?? 0.04)
+        let baseCommitments = Dictionary(uniqueKeysWithValues: plans.map { ($0.id, selectedMonthlyCommitment(for: $0)) })
+        let loanTenures = Dictionary(uniqueKeysWithValues: plans.map { plan in
+            (plan.id, max(1, Int(makeInputModel(for: plan).timePeriod) ?? plan.yearsFromNow) * 12)
+        })
+        var balances = Dictionary(uniqueKeysWithValues: plans.map { plan in
+            let saved = journey.goalDrafts.first(where: { $0.id == plan.id })?.savedAmount
+                ?? goals.first(where: { $0.id == plan.id })?.currentAmount
+                ?? 0
+            return (plan.id, max(0, saved))
+        })
+        var started = Set<UUID>()
+        var loanPayments: [UUID: Int] = [:]
+        var lockedLoanEMIs: [UUID: Double] = [:]
+        var completed: [UUID: Int] = [:]
+        var rows: [GoalFundingMonth] = []
+        let today = Date()
+
+        for month in 0..<1_200 {
+            guard let date = Calendar.current.date(byAdding: .month, value: month, to: today) else { continue }
+            // Apply growth after each 12 elapsed months, matching the other timeline
+            // projection and avoiding a growth jump just because the calendar flips.
+            let yearOffset = month / 12
+            let income: Double
+            let expenses: Double
+            let capacity: Double
+            if current.monthlyIncome > 0 {
+                income = current.monthlyIncome * pow(1 + incomeGrowth, Double(yearOffset))
+                expenses = current.monthlyExpenses * pow(1 + expenseGrowth, Double(yearOffset))
+                capacity = max(0, income - expenses - current.existingDebtEMIs - current.insuranceCommitments - safetyReserve)
+            } else {
+                income = baseCapacity
+                expenses = 0
+                capacity = baseCapacity
+            }
+
+            var remaining = capacity
+            var monthAllocations: [GoalFundingAllocation] = []
+
+            for (index, plan) in plans.enumerated() {
+                let baseRequired = baseCommitments[plan.id] ?? plan.monthlySIP
+                let selectedPlan = chosenPlanIndex[plan.id] ?? 0
+                let isLoan = selectedPlan == 1 || selectedPlan == 2
+                let steppedSIPRequirement = baseRequired * pow(1 + incomeGrowth, Double(yearOffset))
+                let targetMonths = max(0, Calendar.current.dateComponents([.month], from: today, to: plan.targetDate).month ?? plan.yearsFromNow * 12)
+                let delayYears = Double(max(0, month - targetMonths)) / 12
+                let targetInflationMultiplier = pow(1 + plan.inflationRate, delayYears)
+                let loanAdjustedEMI = (lockedLoanEMIs[plan.id] ?? baseRequired) * targetInflationMultiplier
+                let required = isLoan ? loanAdjustedEMI : steppedSIPRequirement
+                if let completedMonth = completed[plan.id], completedMonth <= month {
+                    monthAllocations.append(GoalFundingAllocation(goalID: plan.id, goalName: plan.name, amount: 0, required: required, status: "Completed"))
+                    continue
+                }
+                if mode == .priorityFirst, plans.prefix(index).contains(where: { (completed[$0.id] ?? Int.max) > month }) {
+                    monthAllocations.append(GoalFundingAllocation(goalID: plan.id, goalName: plan.name, amount: 0, required: required, status: "Queued until prior goal completes"))
+                    continue
                 }
 
-                if calculatedGoalPlans.isEmpty {
-                    ContentUnavailableView(
-                        "No goals ready",
-                        systemImage: "target",
-                        description: Text("Add goals in Step 2 to generate your timeline execution plan.")
-                    )
+                if isLoan {
+                    // Loan-based strategies require the full EMI to be affordable;
+                    // a partial payment does not count as a completed repayment month.
+                    guard remaining + 0.01 >= loanAdjustedEMI else {
+                        monthAllocations.append(GoalFundingAllocation(goalID: plan.id, goalName: plan.name, amount: 0, required: required, status: "Waiting for full monthly EMI"))
+                        continue
+                    }
+                    if lockedLoanEMIs[plan.id] == nil {
+                        lockedLoanEMIs[plan.id] = loanAdjustedEMI
+                    }
+                    remaining = max(0, remaining - loanAdjustedEMI)
+                    started.insert(plan.id)
+                    loanPayments[plan.id, default: 0] += 1
+                    monthAllocations.append(GoalFundingAllocation(goalID: plan.id, goalName: plan.name, amount: loanAdjustedEMI, required: loanAdjustedEMI, status: "EMI funded"))
+                    if loanPayments[plan.id, default: 0] >= (loanTenures[plan.id] ?? plan.yearsFromNow * 12) {
+                        completed[plan.id] = month + 1
+                    }
                 } else {
-                    ForEach(calculatedGoalPlans) { plan in
-                        completeGoalPlanCard(plan)
+                    let priorGoalsCompleted = index > 0 && plans.prefix(index).allSatisfy { (completed[$0.id] ?? Int.max) <= month }
+                    let contribution = mode == .priorityFirst || priorGoalsCompleted
+                        ? remaining
+                        : min(remaining, required)
+                    remaining = max(0, remaining - contribution)
+                    if contribution > 0 { started.insert(plan.id) }
+                    if started.contains(plan.id) {
+                        balances[plan.id, default: 0] = balances[plan.id, default: 0] * (1 + selectedBasketAnnualReturn / 12) + contribution
+                        let adjustedTarget = plan.inflationAdjustedAmount * pow(1 + plan.inflationRate, delayYears)
+                        if balances[plan.id, default: 0] >= adjustedTarget {
+                            completed[plan.id] = month + 1
+                        }
+                    }
+                    let status = contribution == 0 ? "No surplus available" : (contribution < required ? "Partially funded" : "Fully funded")
+                    monthAllocations.append(GoalFundingAllocation(goalID: plan.id, goalName: plan.name, amount: contribution, required: required, status: status))
+                }
+            }
+
+            rows.append(GoalFundingMonth(
+                month: month + 1,
+                date: date,
+                income: income,
+                expenses: expenses,
+                availableSurplus: capacity,
+                remainingSurplus: remaining,
+                allocations: monthAllocations
+            ))
+            if completed.count == plans.count { break }
+        }
+        return GoalFundingProjection(months: rows, completionMonths: completed)
+    }
+
+    private var fundingScheduleDisplayRows: [FundingScheduleDisplayRow] {
+        let projection = fundingProjection(for: executionMode)
+        let incomeGrowth = Int((journey.assumptions.incomeGrowthRate ?? 0.05) * 100)
+
+        if fundingScheduleInterval == .monthly {
+            return projection.months.prefix(240).map { month in
+                let isStepUpMonth = month.month > 1 && (month.month - 1) % 12 == 0
+                return FundingScheduleDisplayRow(
+                    id: "month-\(month.month)",
+                    period: month.date.formatted(.dateTime.month(.abbreviated).year()),
+                    date: month.date,
+                    income: month.income,
+                    expenses: month.expenses,
+                    availableSurplus: month.availableSurplus,
+                    monthsCovered: 1,
+                    incomeStepUpNote: isStepUpMonth ? "Income +\(incomeGrowth)%" : nil,
+                    allocations: month.allocations
+                )
+            }
+        }
+
+        let months = projection.months
+        return stride(from: 0, to: months.count, by: 12).compactMap { start in
+            let periodMonths = Array(months[start..<min(start + 12, months.count)])
+            guard let firstMonth = periodMonths.first, let lastMonth = periodMonths.last else { return nil }
+            let allocations = calculatedGoalPlans.map { plan in
+                let amount = periodMonths.reduce(0.0) { sum, month in
+                    sum + (month.allocations.first(where: { $0.goalID == plan.id })?.amount ?? 0)
+                }
+                let required = periodMonths.reduce(0.0) { sum, month in
+                    sum + (month.allocations.first(where: { $0.goalID == plan.id })?.required ?? 0)
+                }
+                let status = amount == 0 ? "No allocation this year" : (amount < required ? "Partially funded this year" : "Commitment funded this year")
+                return GoalFundingAllocation(goalID: plan.id, goalName: plan.name, amount: amount, required: required, status: status)
+            }
+            return FundingScheduleDisplayRow(
+                id: "year-\(start / 12)",
+                period: firstMonth.date.formatted(.dateTime.year()),
+                date: firstMonth.date,
+                income: lastMonth.income,
+                expenses: lastMonth.expenses,
+                availableSurplus: lastMonth.availableSurplus,
+                monthsCovered: periodMonths.count,
+                incomeStepUpNote: start > 0 ? "Income +\(incomeGrowth)%" : nil,
+                allocations: allocations
+            )
+        }
+    }
+
+    private var fundingScheduleSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isFundingScheduleExpanded.toggle()
+                }
+            } label: {
+                HStack {
+                    Label("Income and goal allocation", systemImage: "chart.bar.xaxis")
+                        .font(.subheadline.weight(.bold))
+                    Spacer()
+                    Text(isFundingScheduleExpanded ? "Hide chart" : "Show chart")
+                        .font(.caption.weight(.semibold))
+                    Image(systemName: isFundingScheduleExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.bold))
+                }
+                .foregroundStyle(Color.accentColor)
+                .padding(12)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+
+            if isFundingScheduleExpanded {
+                Picker("Chart interval", selection: $fundingScheduleInterval) {
+                    ForEach(FundingScheduleInterval.allCases) { interval in
+                        Text(interval.rawValue).tag(interval)
                     }
                 }
+                .pickerStyle(.segmented)
+
+                Text(fundingScheduleInterval == .monthly
+                     ? "Monthly view shows the first 20 years. Switch to yearly for the full projection. Labels mark income step-ups."
+                     : "Bars compare monthly income, expenses, available surplus, and each goal’s allocation. Labels mark annual income step-ups.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                let rows = fundingScheduleDisplayRows
+                let seriesNames = ["Income", "Expenses", "Available surplus"] + calculatedGoalPlans.map(\.name)
+                let seriesColors: [Color] = [.green, .orange, .blue] + calculatedGoalPlans.map { colorForCategory($0.category) }
+                GeometryReader { geometry in
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        Chart {
+                            ForEach(rows) { row in
+                                let unit: Calendar.Component = fundingScheduleInterval == .monthly ? .month : .year
+                                BarMark(x: .value("Period", row.date, unit: unit), y: .value("Monthly amount", row.income))
+                                    .position(by: .value("Series", "Income"))
+                                    .foregroundStyle(by: .value("Series", "Income"))
+                                BarMark(x: .value("Period", row.date, unit: unit), y: .value("Monthly amount", row.expenses))
+                                    .position(by: .value("Series", "Expenses"))
+                                    .foregroundStyle(by: .value("Series", "Expenses"))
+                                BarMark(x: .value("Period", row.date, unit: unit), y: .value("Monthly amount", row.availableSurplus))
+                                    .position(by: .value("Series", "Available surplus"))
+                                    .foregroundStyle(by: .value("Series", "Available surplus"))
+
+                                ForEach(row.allocations) { allocation in
+                                    BarMark(
+                                        x: .value("Period", row.date, unit: unit),
+                                        y: .value("Monthly allocation", allocation.amount / Double(max(1, row.monthsCovered)))
+                                    )
+                                    .position(by: .value("Series", allocation.goalName))
+                                    .foregroundStyle(by: .value("Series", allocation.goalName))
+                                }
+
+                                if let stepUp = row.incomeStepUpNote {
+                                    RuleMark(x: .value("Income step-up", row.date))
+                                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                        .foregroundStyle(Color.secondary.opacity(0.55))
+                                        .annotation(position: .top, alignment: .leading) {
+                                            Text(stepUp)
+                                                .font(.system(size: 8, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize()
+                                        }
+                                }
+                            }
+                        }
+                        .chartForegroundStyleScale(domain: seriesNames, range: seriesColors)
+                        .chartLegend(position: .bottom, alignment: .leading, spacing: 8)
+                        .chartXAxis {
+                            if fundingScheduleInterval == .monthly {
+                                AxisMarks(values: .stride(by: .month, count: 3)) { value in
+                                    AxisGridLine()
+                                    AxisTick()
+                                    AxisValueLabel(format: .dateTime.month(.abbreviated).year(.twoDigits))
+                                }
+                            } else {
+                                AxisMarks(values: .stride(by: .year)) { value in
+                                    AxisGridLine()
+                                    AxisTick()
+                                    AxisValueLabel(format: .dateTime.year())
+                                }
+                            }
+                        }
+                        .chartYAxis {
+                            AxisMarks(position: .leading) { value in
+                                AxisGridLine()
+                                AxisValueLabel()
+                            }
+                        }
+                        .frame(width: max(geometry.size.width, CGFloat(rows.count) * (fundingScheduleInterval == .monthly ? 38 : 74)), height: 280)
+                    }
+                }
+                .frame(height: 280)
             }
         }
     }
 
     @ViewBuilder
-    private func completeGoalPlanCard(_ plan: CalculatedGoalPlan) -> some View {
-        let chosenIdx = chosenPlanIndex[plan.id]
-        let startProjection = priorityStartProjections[plan.id]
-        let chosenPlanNames = ["Plan 1: SIP", "Plan 2: Loan", "Plan 3: Stress-Test"]
-        Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            selectedGoalPlanOption = 0
-            simulatingGoalID = plan.id
-        } label: {
+    private var goalTimelineColumns: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Header
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(goalTint(for: plan.category).opacity(0.14))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: goalIcon(for: plan.category))
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(goalTint(for: plan.category))
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(plan.name)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.primary)
-
-                    HStack(spacing: 4) {
-                        Image(systemName: "calendar")
-                            .font(.caption2)
-                        Text("\(plan.yearsFromNow) yrs from now • \(plan.targetDate.formatted(date: .abbreviated, time: .omitted))")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(Color.accentColor)
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(priorityLabel(plan.priority))
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(priorityColor(plan.priority))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(priorityColor(plan.priority).opacity(0.12), in: Capsule())
-
-                    if let idx = chosenIdx {
-                        HStack(spacing: 3) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 9))
-                            Text(chosenPlanNames[idx])
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.green, in: Capsule())
-                    } else {
-                        HStack(spacing: 3) {
-                            Image(systemName: "play.circle")
-                                .font(.system(size: 9))
-                            Text("Tap to Simulate")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .foregroundStyle(.purple)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.purple.opacity(0.10), in: Capsule())
-                    }
-                }
-            }
-
-            Divider()
-
-            // Financial Breakdown: Base Cost -> Inflation Target & Required Monthly SIP
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Target Corpus")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(plan.inflationAdjustedAmount.toCurrency())
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text("Base: \(plan.baseAmount.toCurrency())")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Divider().frame(height: 36)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Recommended Monthly SIP")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text(plan.monthlySIP.toCurrency() + " / mo")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                    Text("Horizon: \(plan.yearsFromNow * 12) months")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(10)
-            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-
-            // Surplus Allocation Status according to executionMode & chosen plan
-            let eff = effectiveAllocations[plan.id]
-            let alloc = multiGoalOptimization.allocations.first(where: { $0.id == plan.id })
-
-            if executionMode == .sequential {
-                if let eff = eff, eff.isLoan {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "banknote.fill")
-                                .foregroundStyle(Color.purple)
-                                .font(.caption)
-                            Text(eff.statusTitle)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Color.primary)
-                            Spacer()
-                        }
-                        Text(eff.statusDescription)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.teal)
-                            .padding(.leading, 18)
-                    }
-                    .padding(8)
-                    .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                } else if let eff = eff, eff.isDualTrackUnlocked {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "bolt.fill")
-                                .foregroundStyle(Color.teal)
-                                .font(.caption)
-                            Text(eff.statusTitle)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Color.primary)
-                            Spacer()
-                        }
-                        Text(eff.statusDescription)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.secondary)
-                            .padding(.leading, 18)
-                    }
-                    .padding(8)
-                    .background(Color.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                } else {
-                    let isFirstGoal = calculatedGoalPlans.first?.id == plan.id
-                    HStack(spacing: 6) {
-                        Image(systemName: isFirstGoal ? "checkmark.seal.fill" : "clock.arrow.circlepath")
-                            .foregroundStyle(isFirstGoal ? Color.green : Color.orange)
-                            .font(.caption)
-                        if isFirstGoal {
-                            Text(eff?.statusTitle ?? "Priority First Focus: \(min(availableMonthlyCapacity, plan.monthlySIP).toCurrency())/mo allocated (100% focused)")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Color.green)
-                        } else {
-                            Text(eff?.statusTitle ?? startProjection.map { "Priority start: \($0.startYear)" } ?? "Waiting for affordability")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .padding(8)
-                    .background(isFirstGoal ? Color.green.opacity(0.08) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                }
-            } else {
-                let allocated = eff?.allocatedMonthlyCapacity ?? (alloc?.allocatedMonthlyCapacity ?? (totalMonthlySIPNeeded > 0 ? (plan.monthlySIP / totalMonthlySIPNeeded) * availableMonthlyCapacity : 0))
-                let deficit = max(0, (eff?.monthlyCommitment ?? plan.monthlySIP) - allocated)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.fill")
-                            .foregroundStyle(.orange)
-                            .font(.caption)
-                        Text("Every Month Allocation: \(allocated.toCurrency()) / mo (Active Concurrently)")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                    }
-                    if deficit > 0 {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.forward.circle")
-                                .foregroundStyle(.secondary)
-                                .font(.system(size: 10))
-                            Text("Monthly Gap: \(deficit.toCurrency()) / mo (Bridgeable via bonus or 10% annual salary step-up)")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.leading, 18)
-                    }
-                }
-                .padding(8)
-                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-            }
-
-            HStack(spacing: 6) {
-                Image(systemName: "chart.line.uptrend.xyaxis")
-                    .foregroundStyle(Color.accentColor)
-                if let startProjection {
-                    Text("Projected free surplus at start: \(startProjection.monthlySurplusAtStart.toCurrency())/mo · \(startProjection.reason)")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Projected surplus: this goal is not affordable within the current growth projection.")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .font(.system(size: 10, weight: .medium))
-            .padding(.horizontal, 4)
-
-            if let startProjection {
-                Text("Year by year free surplus after this plan: " + startProjection.yearlySurpluses.map { "\($0.year) · \($0.amount.toCurrency())/mo" }.joined(separator: "  |  "))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
-            }
-
-            // Recommended Allocation & Fund Types
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Suggested Asset Allocation:")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(plan.assetAllocation)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(goalTint(for: plan.category))
-                }
-
-                HStack {
-                    Text("Fund Categories:")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(plan.recommendedFunds)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-            }
-
-            // Customize Questionnaire Drill-Down — uses simultaneousGesture so it
-            // fires its own action without cancelling the outer card tap.
             HStack {
-                Image(systemName: "slider.horizontal.3")
-                Text("Customize / Fine-Tune Plan Parameters")
+                Image(systemName: "calendar.badge.clock")
+                    .foregroundStyle(Color.accentColor)
+                Text("All Goals Across Your Timeline")
+                    .font(.headline.weight(.bold))
                 Spacer()
-                Image(systemName: "chevron.right")
             }
-            .font(.caption.weight(.bold))
-            .foregroundStyle(goalTint(for: plan.category))
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture().onEnded {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                customizingGoalCategory = plan
-            })
-        }
-        .padding(14)
-        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(
-                    chosenPlanIndex[plan.id] != nil ? Color.green.opacity(0.4) : Color.primary.opacity(0.06),
-                    lineWidth: chosenPlanIndex[plan.id] != nil ? 2 : 1
+
+            if calculatedGoalPlans.isEmpty {
+                ContentUnavailableView(
+                    "No goals ready",
+                    systemImage: "target",
+                    description: Text("Add goals in Step 2 to generate your timeline execution plan.")
                 )
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(calculatedGoalPlans) { plan in
+                            completeGoalPlanCard(plan)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
-        }
-        .buttonStyle(.plain)
     }
 
+    private func completeGoalPlanCard(_ plan: CalculatedGoalPlan) -> some View {
+        let chosenPlanNames = ["Plan 1: SIP", "Plan 2: Loan", "Plan 3: Stress-Test"]
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: goalIcon(for: plan.category))
+                    .foregroundStyle(goalTint(for: plan.category))
+                Text(plan.name)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                Button {
+                    editingGoalDraft = journey.goalDrafts.first(where: { $0.id == plan.id })
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.accentColor)
+                .accessibilityLabel("Edit \(plan.name) inputs")
+            }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                selectedGoalPlanOption = 0
+                simulatingGoalID = plan.id
+            } label: {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Goal requirements")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(priorityLabel(plan.priority))
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(priorityColor(plan.priority))
+                    }
+
+                    Divider()
+
+                    goalRequirementRow("Current requirement", value: plan.baseAmount.toCurrency())
+                    goalRequirementRow("Timeline", value: "\(plan.yearsFromNow) yrs · \(plan.targetDate.formatted(date: .abbreviated, time: .omitted))")
+                    goalRequirementRow("Inflation applied", value: "\((plan.inflationRate * 100).formatted(.number.precision(.fractionLength(0...2))))% p.a.")
+                    goalRequirementRow("Future target", value: plan.inflationAdjustedAmount.toCurrency(), tint: .purple)
+                    goalRequirementRow("Selected monthly commitment", value: selectedMonthlyCommitment(for: plan).toCurrency() + " / mo", tint: .accentColor)
+
+                    if let index = chosenPlanIndex[plan.id], chosenPlanNames.indices.contains(index) {
+                        Label(chosenPlanNames[index], systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Tap to view 3 plans", systemImage: "arrow.up.right.circle")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .frame(width: 270, alignment: .leading)
+        .frame(minHeight: 235, alignment: .topLeading)
+        .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func goalRequirementRow(_ title: String, value: String, tint: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     private func saveAndActivateCompletePlan() {
         UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
@@ -3699,11 +4046,12 @@ struct PlanJourneyView: View {
         appState.updateFinancialPlanningJourney(updated)
 
         // Construct and persist full MasterFinancialPlan snapshot
-        let modeString = executionMode == .sequential ? "Sequential Focus" : "Activate All"
-        let activeGoals: [ActiveGoalPlan] = calculatedGoalPlans.map { plan in
+        let modeString = executionMode == .priorityFirst ? "Priority First" : "Split Surplus"
+        let activeGoals: [ActiveGoalPlan] = calculatedGoalPlans.enumerated().map { index, plan in
             let eff = effectiveAllocations[plan.id]
             let alloc = multiGoalOptimization.allocations.first(where: { $0.id == plan.id })
             let allocated = eff?.allocatedMonthlyCapacity ?? (alloc?.allocatedMonthlyCapacity ?? 0)
+            let isQueued = executionMode == .priorityFirst && index > 0
             let chosenIdx = chosenPlanIndex[plan.id]
             let stratName: String = {
                 if let idx = chosenIdx {
@@ -3713,7 +4061,9 @@ struct PlanJourneyView: View {
                 }
                 return plan.assetAllocation
             }()
-            let note = eff?.statusTitle ?? (alloc?.queueStartsAfterGoalName != nil ? "Queued after \(alloc!.queueStartsAfterGoalName!)" : "Active")
+            let note = isQueued
+                ? "Queued until \(calculatedGoalPlans[index - 1].name) completes"
+                : (eff?.statusTitle ?? (alloc?.queueStartsAfterGoalName != nil ? "Queued after \(alloc!.queueStartsAfterGoalName!)" : "Active"))
             let saved = journey.goalDrafts.first(where: { $0.id == plan.id })?.savedAmount
                 ?? goals.first(where: { $0.id == plan.id })?.currentAmount
                 ?? 0
@@ -3728,7 +4078,7 @@ struct PlanJourneyView: View {
                 allocatedMonthlySurplus: allocated,
                 targetDate: plan.targetDate,
                 strategyName: stratName,
-                status: .onTrack,
+                status: isQueued ? .paused : .onTrack,
                 notes: note
             )
         }
@@ -5158,11 +5508,20 @@ private struct GoalDraftQuickEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: FinancialPlanningGoalDraft
     @State private var amountText: String
+    @State private var inflationText: String
+    @State private var showAmountError = false
+    @FocusState private var focusedField: Field?
     let onSave: (FinancialPlanningGoalDraft) -> Void
+
+    private enum Field {
+        case amount
+        case inflation
+    }
 
     init(draft: FinancialPlanningGoalDraft, onSave: @escaping (FinancialPlanningGoalDraft) -> Void) {
         _draft = State(initialValue: draft)
         _amountText = State(initialValue: draft.targetAmount.map { String(format: "%.0f", $0) } ?? "")
+        _inflationText = State(initialValue: draft.customInflationRate.map { String(format: "%.2f", $0 * 100) } ?? "")
         self.onSave = onSave
     }
 
@@ -5186,8 +5545,24 @@ private struct GoalDraftQuickEditor: View {
                 }
 
                 Section("Target Amount") {
-                    TextField("Amount · try 25L or 1.5Cr", text: $amountText)
+                    TextField("Amount · e.g. 25L or 1.5Cr", text: $amountText)
+                        .keyboardType(.default)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField, equals: .amount)
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
+                }
+
+                Section("Goal Inflation") {
+                    TextField("Annual rate in % · leave blank for plan default", text: $inflationText)
                         .keyboardType(.decimalPad)
+                        .focused($focusedField, equals: .inflation)
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
+                    Text("A custom rate overrides the rate selected in your planning assumptions for this goal.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Edit Milestone")
@@ -5198,13 +5573,30 @@ private struct GoalDraftQuickEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        if let amt = parseFinancialAmount(amountText) {
-                            draft.targetAmount = amt
+                        guard let amt = parseFinancialAmount(amountText), amt > 0 else {
+                            showAmountError = true
+                            return
+                        }
+                        draft.targetAmount = amt
+                        let cleanedInflation = inflationText.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cleanedInflation.isEmpty {
+                            draft.customInflationRate = nil
+                        } else if let rate = Double(cleanedInflation), rate.isFinite, rate >= 0, rate <= 100 {
+                            draft.customInflationRate = rate / 100
                         }
                         onSave(draft)
                         dismiss()
                     }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { focusedField = nil }
+                }
+            }
+            .alert("Enter a target amount", isPresented: $showAmountError) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text("Enter an amount such as 25L, 1.5Cr, or 2500000 before saving this goal.")
             }
         }
     }

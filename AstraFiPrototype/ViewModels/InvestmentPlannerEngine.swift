@@ -1098,7 +1098,7 @@ class InvestmentPlannerEngine {
             }
 
             let monthlyReturnPercent = overridenReturn != nil
-                ? (overridenReturn! / 12.0)
+                ? ((pow(1.0 + overridenReturn! / 100.0, 1.0 / 12.0) - 1.0) * 100.0)
                 : historicalStats.monthlyReturns[(m - 1) % historicalStats.monthlyReturns.count]
             let monthlyReturnRate = monthlyReturnPercent / 100.0
             let monthlyGrowth = periodStartValue * monthlyReturnRate
@@ -1110,10 +1110,10 @@ class InvestmentPlannerEngine {
                 if emiFromPocket {
                     totalInvestedOrPaid += emi
                 } else {
-                    investedPool -= emi
-                    if investedPool < 0 && survivalDuration == nil {
+                    if investedPool < emi && survivalDuration == nil {
                         survivalDuration = Int(ceil(Double(m)/12.0))
                     }
+                    investedPool = max(0, investedPool - emi)
                 }
             }
 
@@ -1211,8 +1211,13 @@ class InvestmentPlannerEngine {
             return (annualMultiplier - 1.0) * 100.0
         }.sorted()
 
+        // Project the selected period's compounded CAGR instead of replaying and repeating
+        // a short historic sequence across a longer loan term. This avoids artificial path
+        // dependence in a forecast that cannot know the future order of returns.
+        let monthlyCAGRPercent = (pow(finalMultiplier, 1.0 / Double(max(1, years * 12))) - 1.0) * 100.0
+
         return HistoricalPortfolioStats(
-            monthlyReturns: weightedMonthly.isEmpty ? [0] : weightedMonthly,
+            monthlyReturns: Array(repeating: monthlyCAGRPercent, count: max(1, years * 12)),
             meanCAGR: meanCAGR,
             p5CAGR: percentile(annualCAGRs, 0.05),
             p25CAGR: percentile(annualCAGRs, 0.25),
@@ -1239,11 +1244,20 @@ class InvestmentPlannerEngine {
         return .diversifiedEquity
     }
 
+    static func historicalProxyCAGR(for assetName: String, years requestedYears: Int) -> Double {
+        let years = [5, 10, 15].contains(requestedYears) ? requestedYears : 10
+        let selectedYears = Array((2011...2025).suffix(years))
+        let assetClass = historicalAssetClass(for: assetName)
+        let multiplier = selectedYears.reduce(1.0) { total, year in
+            total * (1 + annualHistoricalReturn(for: assetClass, year: year) / 100.0)
+        }
+        return (pow(multiplier, 1.0 / Double(years)) - 1.0) * 100.0
+    }
+
     private static func monthlyReturn(for assetClass: HistoricalAssetClass, year: Int, monthIndex: Int) -> Double {
         let annual = annualHistoricalReturn(for: assetClass, year: year) / 100.0
         let baseMonthly = (pow(1.0 + annual, 1.0 / 12.0) - 1.0) * 100.0
-        let seasonalPattern = [-0.35, 0.18, 0.42, -0.12, 0.28, -0.22, 0.31, -0.18, -0.28, 0.36, 0.24, -0.64]
-        return baseMonthly + seasonalPattern[monthIndex % seasonalPattern.count]
+        return baseMonthly
     }
 
     private static func annualHistoricalReturn(for assetClass: HistoricalAssetClass, year: Int) -> Double {

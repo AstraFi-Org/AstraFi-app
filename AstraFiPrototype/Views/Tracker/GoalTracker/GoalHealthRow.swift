@@ -28,6 +28,7 @@ private func goalIcon(for name: String) -> String {
 
 struct GoalHealthRow: View {
     let goal: AstraGoal
+    var isQueued: Bool = false
 
     private var gradient: [Color] { goalGradient(for: goal.goalName) }
     private var icon: String { goalIcon(for: goal.goalName) }
@@ -56,11 +57,18 @@ struct GoalHealthRow: View {
                         .foregroundColor(.white)
                 }
 
-                Text(goal.goalName)
-                    .font(.headline)
-                    .foregroundStyle(
-                        LinearGradient(colors: gradient, startPoint: .leading, endPoint: .trailing)
-                    )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(goal.goalName)
+                        .font(.headline)
+                        .foregroundStyle(
+                            LinearGradient(colors: gradient, startPoint: .leading, endPoint: .trailing)
+                        )
+                    if isQueued {
+                        Label("Queued until priority goal completes", systemImage: "lock.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
 
                 Spacer()
 

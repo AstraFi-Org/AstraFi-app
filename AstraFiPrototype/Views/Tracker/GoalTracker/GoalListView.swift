@@ -14,6 +14,18 @@ struct GoalListView: View {
 
     private var goals: [AstraGoal] { appState.currentProfile?.goals ?? [] }
 
+    private func isQueuedByMasterPlan(_ goalID: UUID) -> Bool {
+        guard let plan = appState.currentProfile?.masterFinancialPlan,
+              plan.planningMode == "Priority First",
+              let index = plan.activeGoals.firstIndex(where: { $0.id == goalID }),
+              index > 0 else { return false }
+        return plan.activeGoals.prefix(index).contains { trackedGoal in
+            let trackerTarget = appState.currentProfile?.goals.first(where: { $0.id == trackedGoal.id })?.targetAmount
+                ?? trackedGoal.inflationCorpus
+            return appState.totalCollected(for: trackedGoal.id) < trackerTarget
+        }
+    }
+
     private var filteredGoals: [AstraGoal] {
         let now = Date()
         return goals.filter { goal in
@@ -80,7 +92,7 @@ struct GoalListView: View {
                             ForEach(filteredGoals) { goal in
                                 NavigationLink(destination: GoalDetailView(appState: appState, goalID: goal.id)) {
 
-                                    GoalHealthRow(goal: goal)
+                                    GoalHealthRow(goal: goal, isQueued: isQueuedByMasterPlan(goal.id))
                                         .background(AppTheme.cardBackground)
                                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                                         .shadow(color: AppTheme.adaptiveShadow, radius: 10, x: 0, y: 4)
