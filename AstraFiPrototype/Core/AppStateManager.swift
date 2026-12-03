@@ -2333,6 +2333,18 @@ final class AppStateManager {
             
             // 1. Update Market Price/NAV
             if inv.investmentType == .mutualFund {
+                // Older tracker entries used the invested amount as a fake
+                // NAV when no quote was available. Clear that sentinel so a
+                // failed quote cannot keep valuing units at the SIP amount.
+                if inv.mode == .sip,
+                   inv.investmentAmount > 0,
+                   inv.lastNAV == inv.investmentAmount,
+                   inv.livePrice == inv.investmentAmount {
+                    profile.investments[i].lastNAV = nil
+                    profile.investments[i].livePrice = nil
+                    updated = true
+                }
+
                 if inv.schemeCode == nil {
                     if let code = mfService.findSchemeCode(for: inv.investmentName) {
                         profile.investments[i].schemeCode = code

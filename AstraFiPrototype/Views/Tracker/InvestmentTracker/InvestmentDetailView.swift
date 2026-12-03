@@ -417,12 +417,7 @@ struct InvestmentDetailView: View {
                 Divider().padding(.leading)
             }
 
-            detailRow(label: "Absolute Growth", value: formatPercentage(profitPct), valueColor: profitPct >= 0 ? .green : .red)
-            Divider().padding(.leading)
-
             detailRow(label: gain >= 0 ? "Total Profit" : "Total Loss", value: gain >= 0 ? "+" + gain.toCurrency() : gain.toCurrency(), valueColor: gain >= 0 ? .green : .red)
-            Divider().padding(.leading)
-            detailRow(label: "Investment Mode", value: inv?.mode.rawValue ?? "—")
         }
         .investmentDetailCardStyle(colorScheme: colorScheme)
     }

@@ -1,103 +1,26 @@
 import SwiftUI
-import AVFoundation
-import Photos
-import CoreLocation
-import Contacts
+import Supabase
+import Auth
 import UserNotifications
-import AppTrackingTransparency
-import LocalAuthentication
 
 @Observable
 class PrivacyPermissionManager {
-    var cameraStatus: AVAuthorizationStatus = .notDetermined
-    var microphoneStatus: AVAuthorizationStatus = .notDetermined
-    var photosStatus: PHAuthorizationStatus = .notDetermined
-    var locationStatus: CLAuthorizationStatus = .notDetermined
-    var contactsStatus: CNAuthorizationStatus = .notDetermined
     var notificationsStatus: UNAuthorizationStatus = .notDetermined
-    var trackingStatus: ATTrackingManager.AuthorizationStatus = .notDetermined
-    
-    private let locationManager = CLLocationManager()
     
     init() {
         refreshAll()
     }
     
     func refreshAll() {
-        // Camera
-        cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
-        
-        // Microphone
-        microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        
-        // Photos
-        photosStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        
-        // Location
-        locationStatus = locationManager.authorizationStatus
-        
-        // Contacts
-        contactsStatus = CNContactStore.authorizationStatus(for: .contacts)
-        
-        // Notifications
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             DispatchQueue.main.async {
                 self?.notificationsStatus = settings.authorizationStatus
             }
         }
         
-        // Tracking
-        trackingStatus = ATTrackingManager.trackingAuthorizationStatus
     }
     
     // Request functions
-    func requestCamera(completion: @escaping (Bool) -> Void) {
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-            DispatchQueue.main.async {
-                self?.refreshAll()
-                completion(granted)
-            }
-        }
-    }
-    
-    func requestMicrophone(completion: @escaping (Bool) -> Void) {
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-            DispatchQueue.main.async {
-                self?.refreshAll()
-                completion(granted)
-            }
-        }
-    }
-    
-    func requestPhotos(completion: @escaping (Bool) -> Void) {
-        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
-            DispatchQueue.main.async {
-                self?.refreshAll()
-                completion(status == .authorized || status == .limited)
-            }
-        }
-    }
-    
-    func requestLocation(completion: @escaping (Bool) -> Void) {
-        // Location requires requesting via the manager itself
-        locationManager.requestWhenInUseAuthorization()
-        // We'll delay slightly to let status change, or let the OS dialog handle it
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.refreshAll()
-            let status = self?.locationStatus ?? .notDetermined
-            completion(status == .authorizedWhenInUse || status == .authorizedAlways)
-        }
-    }
-    
-    func requestContacts(completion: @escaping (Bool) -> Void) {
-        CNContactStore().requestAccess(for: .contacts) { [weak self] granted, _ in
-            DispatchQueue.main.async {
-                self?.refreshAll()
-                completion(granted)
-            }
-        }
-    }
-    
     func requestNotifications(completion: @escaping (Bool) -> Void) {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { [weak self] granted, _ in
             DispatchQueue.main.async {
@@ -107,14 +30,6 @@ class PrivacyPermissionManager {
         }
     }
     
-    func requestTracking(completion: @escaping (Bool) -> Void) {
-        ATTrackingManager.requestTrackingAuthorization { [weak self] status in
-            DispatchQueue.main.async {
-                self?.refreshAll()
-                completion(status == .authorized)
-            }
-        }
-    }
 }
 
 struct PrivacyControlsView: View {
@@ -123,11 +38,6 @@ struct PrivacyControlsView: View {
     @Environment(\.scenePhase) private var scenePhase
     
     @State private var permissionManager = PrivacyPermissionManager()
-    
-    // Custom app-level consents stored in AppStorage
-    @AppStorage("privacyAnalyticsSharingEnabled") private var analyticsSharingEnabled = true
-    @AppStorage("privacyThirdPartySharingEnabled") private var thirdPartySharingEnabled = true
-    @AppStorage("privacyPersonalizationEnabled") private var personalizationEnabled = true
     
     // Alerts state
     @State private var alertMessage: String?
@@ -148,7 +58,6 @@ struct PrivacyControlsView: View {
             .listRowBackground(Color.clear)
             
             Section {
-                // Notifications Toggle
                 makePermissionToggleRow(
                     title: "Push Notifications",
                     subtitle: "Receive alerts for plan updates and insurance renewal reminders.",
@@ -158,106 +67,10 @@ struct PrivacyControlsView: View {
                     isOn: isNotificationAuthorized,
                     onToggleChanged: { _ in handleToggleTap("Notifications") }
                 )
-                
-                // Camera Toggle
-                makePermissionToggleRow(
-                    title: "Camera",
-                    subtitle: "Scan financial documents and capture profile pictures.",
-                    icon: "camera.fill",
-                    color: Color(hex: "#007AFF"),
-                    status: cameraStatusString,
-                    isOn: isCameraAuthorized,
-                    onToggleChanged: { _ in handleToggleTap("Camera") }
-                )
-                
-                // Photos Toggle
-                makePermissionToggleRow(
-                    title: "Photo Library",
-                    subtitle: "Access document screenshots and upload profile images.",
-                    icon: "photo.on.rectangle.angled",
-                    color: Color(hex: "#FF2D55"),
-                    status: photosStatusString,
-                    isOn: isPhotosAuthorized,
-                    onToggleChanged: { _ in handleToggleTap("Photos") }
-                )
-                
-                // Microphone Toggle
-                makePermissionToggleRow(
-                    title: "Microphone",
-                    subtitle: "Enable voice commands for searching insights.",
-                    icon: "mic.fill",
-                    color: Color(hex: "#5856D6"),
-                    status: microphoneStatusString,
-                    isOn: isMicrophoneAuthorized,
-                    onToggleChanged: { _ in handleToggleTap("Microphone") }
-                )
-                
-                // Location Toggle
-                makePermissionToggleRow(
-                    title: "Location Services",
-                    subtitle: "Enhance security by detecting region-specific access.",
-                    icon: "location.fill",
-                    color: Color(hex: "#34C759"),
-                    status: locationStatusString,
-                    isOn: isLocationAuthorized,
-                    onToggleChanged: { _ in handleToggleTap("Location") }
-                )
-                
-                // Contacts Toggle
-                makePermissionToggleRow(
-                    title: "Contacts",
-                    subtitle: "Easily split expenses with your friends and family.",
-                    icon: "person.2.fill",
-                    color: Color(hex: "#FF9F0A"),
-                    status: contactsStatusString,
-                    isOn: isContactsAuthorized,
-                    onToggleChanged: { _ in handleToggleTap("Contacts") }
-                )
-                
-                // Tracking Toggle
-                makePermissionToggleRow(
-                    title: "App Tracking",
-                    subtitle: "Help improve AstraFi by allowing anonymous tracking.",
-                    icon: "person.and.arrow.left.and.arrow.right",
-                    color: Color(hex: "#8E8E93"),
-                    status: trackingStatusString,
-                    isOn: isTrackingAuthorized,
-                    onToggleChanged: { _ in handleToggleTap("Tracking") }
-                )
             } header: {
-                Text("System Permissions")
+                Text("Notifications")
             } footer: {
-                Text("Enable permissions to access native features. Toggling will ask or direct you to iPhone System Settings.")
-            }
-            
-            Section {
-                NativeSettingsToggleRow(
-                    title: "Analytics & Crashes",
-                    subtitle: "Share anonymous diagnostic data to help us improve.",
-                    icon: "chart.xyaxis.line",
-                    color: Color(hex: "#5856D6"),
-                    isOn: $analyticsSharingEnabled
-                )
-                
-                NativeSettingsToggleRow(
-                    title: "Personalization",
-                    subtitle: "Allow recommendations tailored to your profile.",
-                    icon: "sparkles",
-                    color: Color(hex: "#FF9F0A"),
-                    isOn: $personalizationEnabled
-                )
-                
-                NativeSettingsToggleRow(
-                    title: "Third-Party Data Sharing",
-                    subtitle: "Allow secure sharing with financial institutions.",
-                    icon: "arrow.up.right.and.arrow.down.left.rectangle",
-                    color: Color(hex: "#34C759"),
-                    isOn: $thirdPartySharingEnabled
-                )
-            } header: {
-                Text("Data & Consent")
-            } footer: {
-                Text("These settings apply to app-level storage and local custom analytics.")
+                Text("Notifications can be enabled or changed in iPhone Settings.")
             }
             
             Section {
@@ -266,14 +79,19 @@ struct PrivacyControlsView: View {
                 } label: {
                     HStack {
                         Spacer()
-                        Image(systemName: "trash")
-                            .font(.system(size: 16, weight: .semibold))
-                        Text("Delete Account")
-                            .fontWeight(.semibold)
+                        if isDeleting {
+                            ProgressView("Deleting account…")
+                        } else {
+                            Image(systemName: "trash")
+                                .font(.system(size: 16, weight: .semibold))
+                            Text("Delete Account")
+                                .fontWeight(.semibold)
+                        }
                         Spacer()
                     }
                     .padding(.vertical, 5)
                 }
+                .disabled(isDeleting)
             } header: {
                 Text("Account Deletion")
             } footer: {
@@ -381,7 +199,7 @@ struct PrivacyControlsView: View {
                 .font(.title3)
                 .fontWeight(.bold)
             
-            Text("We respect your choices. Manage system permissions, customize third-party data sharing consents, or request account removal instantly.")
+            Text("Review your privacy information and manage account deletion.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -405,84 +223,6 @@ struct PrivacyControlsView: View {
         permissionManager.notificationsStatus == .authorized || permissionManager.notificationsStatus == .provisional
     }
     
-    private var cameraStatusString: String {
-        switch permissionManager.cameraStatus {
-        case .authorized: return "Allowed"
-        case .denied, .restricted: return "Denied"
-        case .notDetermined: return "Not Requested"
-        default: return "Not Requested"
-        }
-    }
-    
-    private var isCameraAuthorized: Bool {
-        permissionManager.cameraStatus == .authorized
-    }
-    
-    private var microphoneStatusString: String {
-        switch permissionManager.microphoneStatus {
-        case .authorized: return "Allowed"
-        case .denied, .restricted: return "Denied"
-        case .notDetermined: return "Not Requested"
-        default: return "Not Requested"
-        }
-    }
-    
-    private var isMicrophoneAuthorized: Bool {
-        permissionManager.microphoneStatus == .authorized
-    }
-    
-    private var photosStatusString: String {
-        switch permissionManager.photosStatus {
-        case .authorized, .limited: return "Allowed"
-        case .denied, .restricted: return "Denied"
-        case .notDetermined: return "Not Requested"
-        default: return "Not Requested"
-        }
-    }
-    
-    private var isPhotosAuthorized: Bool {
-        permissionManager.photosStatus == .authorized || permissionManager.photosStatus == .limited
-    }
-    
-    private var locationStatusString: String {
-        switch permissionManager.locationStatus {
-        case .authorizedAlways, .authorizedWhenInUse, .authorized: return "Allowed"
-        case .denied, .restricted: return "Denied"
-        case .notDetermined: return "Not Requested"
-        default: return "Not Requested"
-        }
-    }
-    
-    private var isLocationAuthorized: Bool {
-        permissionManager.locationStatus == .authorizedAlways || permissionManager.locationStatus == .authorizedWhenInUse
-    }
-    
-    private var contactsStatusString: String {
-        switch permissionManager.contactsStatus {
-        case .authorized: return "Allowed"
-        case .denied, .restricted: return "Denied"
-        case .notDetermined: return "Not Requested"
-        default: return "Not Requested"
-        }
-    }
-    
-    private var isContactsAuthorized: Bool {
-        permissionManager.contactsStatus == .authorized
-    }
-    
-    private var trackingStatusString: String {
-        switch permissionManager.trackingStatus {
-        case .authorized: return "Allowed"
-        case .denied, .restricted: return "Denied"
-        case .notDetermined: return "Not Requested"
-        default: return "Not Requested"
-        }
-    }
-    
-    private var isTrackingAuthorized: Bool {
-        permissionManager.trackingStatus == .authorized
-    }
-    
     // Toggles logic
     private func handleToggleTap(_ type: String) {
         switch type {
@@ -491,48 +231,6 @@ struct PrivacyControlsView: View {
                 permissionManager.requestNotifications { _ in }
             } else {
                 redirectedPermissionName = "Notifications"
-                showingSettingsRedirectAlert = true
-            }
-        case "Camera":
-            if permissionManager.cameraStatus == .notDetermined {
-                permissionManager.requestCamera { _ in }
-            } else {
-                redirectedPermissionName = "Camera"
-                showingSettingsRedirectAlert = true
-            }
-        case "Microphone":
-            if permissionManager.microphoneStatus == .notDetermined {
-                permissionManager.requestMicrophone { _ in }
-            } else {
-                redirectedPermissionName = "Microphone"
-                showingSettingsRedirectAlert = true
-            }
-        case "Photos":
-            if permissionManager.photosStatus == .notDetermined {
-                permissionManager.requestPhotos { _ in }
-            } else {
-                redirectedPermissionName = "Photos"
-                showingSettingsRedirectAlert = true
-            }
-        case "Location":
-            if permissionManager.locationStatus == .notDetermined {
-                permissionManager.requestLocation { _ in }
-            } else {
-                redirectedPermissionName = "Location Services"
-                showingSettingsRedirectAlert = true
-            }
-        case "Contacts":
-            if permissionManager.contactsStatus == .notDetermined {
-                permissionManager.requestContacts { _ in }
-            } else {
-                redirectedPermissionName = "Contacts"
-                showingSettingsRedirectAlert = true
-            }
-        case "Tracking":
-            if permissionManager.trackingStatus == .notDetermined {
-                permissionManager.requestTracking { _ in }
-            } else {
-                redirectedPermissionName = "App Tracking"
                 showingSettingsRedirectAlert = true
             }
         default:
@@ -549,10 +247,32 @@ struct PrivacyControlsView: View {
     
     private func performAccountDeletion() {
         isDeleting = true
-        // Mock API deletion delay
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            isDeleting = false
-            showingDeleteFinalSuccess = true
+        Task {
+            defer { isDeleting = false }
+            do {
+                let session = try await supabase.auth.session
+                guard let url = URL(string: "https://vldnxejhmiovdhjxxgdz.supabase.co/functions/v1/delete-account") else {
+                    throw URLError(.badURL)
+                }
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+                request.setValue("sb_publishable_PXbdp55T-1W50F6_18twdg_laCNJKqR", forHTTPHeaderField: "apikey")
+                request.httpBody = Data("{}".utf8)
+
+                let (_, response) = try await URLSession.shared.data(for: request)
+                guard let response = response as? HTTPURLResponse,
+                      (200..<300).contains(response.statusCode) else {
+                    throw NSError(domain: "AccountDeletion", code: 1, userInfo: [NSLocalizedDescriptionKey: "Account deletion could not be completed. Please try again or contact support."])
+                }
+                UpstoxViewModel.shared.disconnect()
+                UserDefaults.standard.removeObject(forKey: "profileImageData")
+                showingDeleteFinalSuccess = true
+            } catch {
+                alertMessage = error.localizedDescription
+                showingAlert = true
+            }
         }
     }
     

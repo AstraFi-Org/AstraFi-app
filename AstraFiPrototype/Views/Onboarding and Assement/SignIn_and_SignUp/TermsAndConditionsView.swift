@@ -42,8 +42,8 @@ struct TermsAndConditionsView: View {
                     TermsSectionView(
                         icon: "lock.shield",
                         iconColor: .green,
-                        title: "2. Data Privacy & Setu Integration",
-                        content: "AstraFi uses Setu (an RBI-approved Account Aggregator) to securely fetch your financial data. Your data is encrypted end-to-end and is used strictly to provide you with personalized financial insights. We will never sell your personal or financial data to third parties."
+                        title: "2. Financial Information",
+                        content: "You can enter financial information manually. If you choose to connect a supported third-party account, that provider's authorization and data terms apply. Review AstraFi's Privacy Policy for details about data collection, use, sharing, retention, and deletion."
                     )
                     
                     TermsSectionView(

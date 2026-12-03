@@ -124,8 +124,9 @@ struct SignUpView: View {
     @State private var showPassword: Bool = false
     @State private var confirmPassword: String = ""
     @State private var showConfirmPassword: Bool = false
-    @State private var agreedToTerms: Bool = true
+    @State private var agreedToTerms: Bool = false
     @State private var showTermsSheet: Bool = false
+    @State private var showPrivacyPolicy: Bool = false
     @State private var showPasswordRules: Bool = false
 
     var body: some View {
@@ -198,6 +199,14 @@ struct SignUpView: View {
                                     .font(.system(size: 14)).foregroundColor(.primary)
                                 Button("Terms & Conditions") {
                                     showTermsSheet = true
+                                }
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(brandGradient)
+                                    .underline()
+                                Text(" and ")
+                                    .font(.system(size: 14)).foregroundColor(.primary)
+                                Button("Privacy Policy") {
+                                    showPrivacyPolicy = true
                                 }
                                     .font(.system(size: 14))
                                     .foregroundStyle(brandGradient)
@@ -283,6 +292,11 @@ struct SignUpView: View {
         }
         .sheet(isPresented: $showTermsSheet) {
             TermsAndConditionsView(agreedToTerms: $agreedToTerms)
+        }
+        .sheet(isPresented: $showPrivacyPolicy) {
+            NavigationStack {
+                PrivacyPolicyView()
+            }
         }
         .alert("Password Requirements", isPresented: $showPasswordRules) {
             Button("Got it", role: .cancel) { }

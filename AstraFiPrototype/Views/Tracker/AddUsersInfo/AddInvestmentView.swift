@@ -871,13 +871,16 @@ struct AddInvestmentView: View {
             mode: effectiveMode,
             schemeCode: selectedSchemeCode,
             isin: selectedISIN,
-            lastNAV: marketPrice ?? staticCurrentValue,
+            // A contribution amount is not a market price. Using it as a NAV
+            // multiplies the SIP's units by the monthly contribution and can
+            // make the displayed portfolio value many times too large.
+            lastNAV: marketPrice,
             lastUpdated: Date(),
             units: resolvedUnits ?? (effectiveMode == .sip && selectedType == .ppf ? elapsedContributionCount : 1),
             purchaseNAV: purchaseNAVForSavedInvestment(investedAmount: investedAmount, units: resolvedUnits),
             symbol: selectedMarketAsset?.symbol,
             quantity: resolvedUnits,
-            livePrice: marketPrice ?? staticCurrentValue,
+            livePrice: marketPrice,
             priceChange: selectedMarketAsset?.priceChange,
             priceChangePercentage: selectedMarketAsset?.priceChangePercentage
         )

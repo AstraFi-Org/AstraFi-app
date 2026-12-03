@@ -1,4 +1,6 @@
 import Foundation
+import Supabase
+import Auth
 
 enum UpstoxServiceError: LocalizedError {
     case missingConfiguration
@@ -12,7 +14,7 @@ enum UpstoxServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingConfiguration:
-            return "Add your Upstox API key, secret, and redirect URI in APIConfig before connecting."
+            return "Upstox connection is not configured. Please contact AstraFi support."
         case .invalidAuthorizationURL:
             return "Could not create the Upstox authorization URL."
         case .invalidResponse:
@@ -29,13 +31,16 @@ enum UpstoxServiceError: LocalizedError {
     }
 }
 
+private struct UpstoxTokenExchangeRequest: Encodable {
+    let code: String
+}
+
 struct UpstoxService {
     static let shared = UpstoxService()
 
     private let tokenService = "com.astrafi.upstox"
     private let accessTokenAccount = "accessToken"
     private let authorizationBaseURL = URL(string: "https://api.upstox.com/v2/login/authorization/dialog")!
-    private let tokenURL = URL(string: "https://api.upstox.com/v2/login/authorization/token")!
     private let profileURL = URL(string: "https://api.upstox.com/v2/user/profile")!
     private let holdingsURL = URL(string: "https://api.upstox.com/v2/portfolio/long-term-holdings")!
     private let positionsURL = URL(string: "https://api.upstox.com/v2/portfolio/short-term-positions")!
@@ -64,25 +69,21 @@ struct UpstoxService {
     }
 
     func exchangeCodeForToken(_ code: String) async throws -> String {
-        guard !APIConfig.upstoxAPIKey.isEmpty,
-              !APIConfig.upstoxAPISecret.isEmpty,
-              !APIConfig.redirectURI.isEmpty else {
+        guard !APIConfig.upstoxAPIKey.isEmpty, !APIConfig.redirectURI.isEmpty else {
             throw UpstoxServiceError.missingConfiguration
         }
 
-        var request = URLRequest(url: tokenURL)
+        let session = try await supabase.auth.session
+        guard let functionURL = URL(string: "https://vldnxejhmiovdhjxxgdz.supabase.co/functions/v1/exchange-upstox-token") else {
+            throw UpstoxServiceError.invalidResponse
+        }
+        var request = URLRequest(url: functionURL)
         request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let form: [String: String] = [
-            "code": code,
-            "client_id": APIConfig.upstoxAPIKey,
-            "client_secret": APIConfig.upstoxAPISecret,
-            "redirect_uri": APIConfig.redirectURI,
-            "grant_type": "authorization_code"
-        ]
-        request.httpBody = form.percentEncoded()
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("sb_publishable_PXbdp55T-1W50F6_18twdg_laCNJKqR", forHTTPHeaderField: "apikey")
+        request.httpBody = try JSONEncoder().encode(UpstoxTokenExchangeRequest(code: code))
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)

@@ -334,7 +334,10 @@ extension AstraInvestment {
         if calculated > 0 {
             return calculated
         }
-        return investmentAmount.safeFinite
+        // With no usable quote, show contributed capital as the temporary
+        // value. For a SIP that is the accumulated contributions, not one
+        // month's contribution.
+        return totalInvestedAmount.safeFinite
     }
 
     var currentGain: Double {

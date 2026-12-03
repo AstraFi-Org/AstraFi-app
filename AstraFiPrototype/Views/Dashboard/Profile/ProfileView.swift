@@ -153,7 +153,7 @@ struct ProfileView: View {
                     Label("Help & Support", systemImage: "questionmark.circle")
                 }
 
-                NavigationLink(destination: ProfileInformationView(section: .termsAndPrivacy)) {
+                NavigationLink(destination: PrivacyPolicyView()) {
                     Label("Terms & Privacy Policy", systemImage: "doc.plaintext")
                 }
             }
@@ -362,6 +362,8 @@ private struct ProfileInformationView: View {
                 Section {
                     Text("For account access or data questions, use the Security and Privacy Controls sections in your profile.")
                         .foregroundStyle(.secondary)
+                    Link("Email support", destination: URL(string: "mailto:astrafi2580@gmail.com")!)
+                    Link("AstraFi website", destination: URL(string: "https://astrafi-seven.vercel.app/")!)
                 } header: {
                     Text("Need more help?")
                 }

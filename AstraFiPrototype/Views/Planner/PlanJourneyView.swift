@@ -85,19 +85,12 @@ private struct FundingScheduleDisplayRow: Identifiable {
 }
 
 private struct JourneyInvestmentPaceForecast {
-    let linkedInvested: Double
-    let linkedCurrentValue: Double
     let expectedAnnualRate: Double
     let actualAnnualRate: Double?
     let expectedValueAtTargetDate: Double
     let actualValueAtTargetDate: Double?
     let expectedCompletionDate: Date?
     let actualCompletionDate: Date?
-
-    var completionDifferenceDays: Int? {
-        guard let expectedCompletionDate, let actualCompletionDate else { return nil }
-        return Calendar.current.dateComponents([.day], from: actualCompletionDate, to: expectedCompletionDate).day
-    }
 }
 
 private func parseFinancialAmount(_ rawValue: String) -> Double? {
@@ -165,6 +158,7 @@ struct PlanJourneyView: View {
     @State private var showDeleteGoalConfirmation = false
     @State private var showResetJourneyConfirmation = false
     @State private var showDeleteCompletePlanConfirmation = false
+    @State private var expandedJourneyGoalIDs: Set<UUID> = []
 
     private var profile: AstraUserProfile? { appState.currentProfile }
     private var journey: FinancialPlanningJourney { profile?.planningJourney ?? FinancialPlanningJourney() }
@@ -793,30 +787,47 @@ struct PlanJourneyView: View {
                 }
             } else {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 2) {
-                        if hasExistingJourney {
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.spring(response: 0.35)) {
+                                hasStartedPlanning = true
+                            }
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 36, height: 40)
+                        }
+                        .accessibilityLabel("Edit financial journey")
+                        .buttonStyle(.plain)
+
+                        Menu {
                             Button(role: .destructive) {
                                 showDeleteCompletePlanConfirmation = true
                             } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.red)
-                                    .frame(width: 36, height: 40)
+                                Label("Delete Plan", systemImage: "trash")
                             }
-                            .accessibilityLabel("Delete Financial Plan")
-                            .buttonStyle(.plain)
-                        }
 
-                        Button {
-                            showPlanGoalSelection = true
+                            Button {
+                                withAnimation(.spring(response: 0.35)) {
+                                    hasStartedPlanning = true
+                                }
+                            } label: {
+                                Label("Edit", systemImage: "pencil")
+                            }
+
+                            Button {
+                                showResetJourneyConfirmation = true
+                            } label: {
+                                Label("Start Fresh", systemImage: "arrow.counterclockwise")
+                            }
                         } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 16, weight: .semibold))
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .frame(width: 36, height: 40)
                         }
-                        .accessibilityLabel("Add a new goal")
-                        .buttonStyle(.plain)
+                        .accessibilityLabel("More financial journey actions")
                     }
                 }
             }
@@ -1254,8 +1265,6 @@ struct PlanJourneyView: View {
 
     private func investmentPaceForecast(for goal: DisplayableJourneyGoal) -> JourneyInvestmentPaceForecast {
         let linked = appState.investments(for: goal.id).filter { $0.status != .withdrawn }
-        let linkedInvested = linked.reduce(0.0) { $0 + $1.totalInvestedAmount }
-        let linkedValue = linked.reduce(0.0) { $0 + $1.currentValue }
         let matureInvestments = linked.filter { $0.tenureInYears >= 0.5 && $0.totalInvestedAmount > 0 }
         let matureWeight = matureInvestments.reduce(0.0) { $0 + $1.totalInvestedAmount }
         let actualRate: Double? = matureWeight > 0
@@ -1308,8 +1317,6 @@ struct PlanJourneyView: View {
             )
         }
         return JourneyInvestmentPaceForecast(
-            linkedInvested: linkedInvested,
-            linkedCurrentValue: linkedValue,
             expectedAnnualRate: expectedRate,
             actualAnnualRate: actualRate,
             expectedValueAtTargetDate: expectedValue,
@@ -1478,7 +1485,6 @@ struct PlanJourneyView: View {
             journeyFinancialSummary
             journeyTimelineSection
             journeyAnalyticsSection
-            journeyBottomActions
         }
     }
 
@@ -1874,6 +1880,18 @@ struct PlanJourneyView: View {
                     }
                 }
 
+                let linkedInvestments = appState.investments(for: goal.id).filter { $0.status != .withdrawn }
+                let goalInvested = linkedInvestments.reduce(0.0) { $0 + $1.totalInvestedAmount }
+                HStack {
+                    Text("Total invested")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(goalInvested.toCurrency())
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(goalInvested > 0 ? .primary : .secondary)
+                }
+
                 // Styled Progress Bar
                 VStack(spacing: 3) {
                     GeometryReader { geo in
@@ -1924,7 +1942,18 @@ struct PlanJourneyView: View {
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
 
-                journeyInvestmentPaceCard(for: goal)
+                if expandedJourneyGoalIDs.contains(goal.id) {
+                    journeyInvestmentPaceCard(for: goal)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                HStack(spacing: 4) {
+                    Text(expandedJourneyGoalIDs.contains(goal.id) ? "Hide details" : "View funds")
+                        .font(.system(size: 10, weight: .medium))
+                    Image(systemName: expandedJourneyGoalIDs.contains(goal.id) ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                }
+                .foregroundStyle(Color.accentColor)
 
                 // Shared Funding Window Warning
                 if !sameYearGoals.isEmpty {
@@ -1948,6 +1977,17 @@ struct PlanJourneyView: View {
                     .stroke(Color.primary.opacity(0.06), lineWidth: 1)
             )
             .shadow(color: Color.black.opacity(0.02), radius: 6, x: 0, y: 2)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .onTapGesture {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    if expandedJourneyGoalIDs.contains(goal.id) {
+                        expandedJourneyGoalIDs.remove(goal.id)
+                    } else {
+                        expandedJourneyGoalIDs.insert(goal.id)
+                    }
+                }
+            }
+            .accessibilityAddTraits(.isButton)
             .padding(.bottom, isLast ? 0 : 16)
         }
     }
@@ -1955,78 +1995,82 @@ struct PlanJourneyView: View {
     private func journeyInvestmentPaceCard(for goal: DisplayableJourneyGoal) -> some View {
         let forecast = investmentPaceForecast(for: goal)
         return VStack(alignment: .leading, spacing: 7) {
-            Label("Investment pace", systemImage: "chart.line.uptrend.xyaxis")
+            Label("Your investments", systemImage: "chart.line.uptrend.xyaxis")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Color.accentColor)
 
-            if forecast.linkedInvested > 0 || forecast.linkedCurrentValue > 0 {
-                HStack {
-                    Text("Linked investments")
+            let linkedInvestments = appState.investments(for: goal.id).filter { $0.status != .withdrawn }
+            if !linkedInvestments.isEmpty {
+                ForEach(linkedInvestments) { investment in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(investment.investmentName)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        HStack(spacing: 4) {
+                            Text("Invested \(investment.totalInvestedAmount.toCurrency())")
+                            Spacer(minLength: 4)
+                            Text("Now \(investment.currentValue.toCurrency())")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(forecast.linkedInvested.toCurrency()) invested → \(forecast.linkedCurrentValue.toCurrency()) now")
-                        .fontWeight(.semibold)
+                    }
+                    .padding(.vertical, 4)
+                    if investment.id != linkedInvestments.last?.id {
+                        Divider().opacity(0.55)
+                    }
                 }
-                .font(.system(size: 10))
+
             } else {
-                Text("No linked investment yet; the estimates below use the planned monthly contribution.")
-                    .font(.system(size: 10))
+                Text("No funds linked to this goal yet.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            if !linkedInvestments.isEmpty {
+                Divider().padding(.vertical, 2)
+                Text("Projection")
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
 
             HStack {
-                Text("Expected value by target date (\(Int(forecast.expectedAnnualRate * 100))%/yr)")
+                Text("Expected by deadline (\(Int(forecast.expectedAnnualRate * 100))% return)")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 6)
                 Text(forecast.expectedValueAtTargetDate.toCurrency(compact: true))
                     .fontWeight(.bold)
                     .foregroundStyle(Color.accentColor)
             }
-            .font(.system(size: 10))
+            .font(.system(size: 11))
 
             if let actualRate = forecast.actualAnnualRate {
                 HStack {
-                    Text("Current fund pace (annualized)")
+                    Text("At current pace (\(actualRate * 100, specifier: "%.1f")%/yr)")
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(actualRate * 100, specifier: "%.1f")%/yr")
+                    Spacer(minLength: 6)
+                    Text(forecast.actualValueAtTargetDate?.toCurrency(compact: true) ?? "—")
                         .fontWeight(.semibold)
                 }
-                .font(.system(size: 10))
-
-                if let actualValue = forecast.actualValueAtTargetDate {
-                    HStack {
-                        Text("Value by target date at current pace")
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 6)
-                        Text(actualValue.toCurrency(compact: true))
-                            .fontWeight(.bold)
-                    }
-                    .font(.system(size: 10))
-                }
-
-                if let difference = forecast.completionDifferenceDays {
-                    let paceText = difference > 0
-                        ? "About \(difference) days earlier than expected"
-                        : difference < 0
-                            ? "About \(abs(difference)) days later than expected"
-                            : "On the expected completion pace"
-                    Text(paceText)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(difference >= 0 ? Color.green : Color.orange)
-                }
-            } else if !appState.investments(for: goal.id).isEmpty {
-                Text("Fund pace comparison will be available after 6 months of linked performance data.")
+                .font(.system(size: 11))
+            } else if !linkedInvestments.isEmpty {
+                Text("Fund pace available after 6 months")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
 
-            if let expectedDate = forecast.expectedCompletionDate {
-                Text("Expected completion: \(expectedDate.formatted(date: .abbreviated, time: .omitted))")
-                    .font(.system(size: 10, weight: .semibold))
+            if let actualDate = forecast.actualCompletionDate {
+                Text("At this pace · \(actualDate.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.primary)
+            } else if let expectedDate = forecast.expectedCompletionDate {
+                Text("Estimated completion · \(expectedDate.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.primary)
             } else {
-                Text("At the current contribution pace, the target is not reached within 100 years.")
+                Text("Increase contributions to reach this goal sooner.")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
@@ -2470,81 +2514,6 @@ struct PlanJourneyView: View {
                 goalName: goal.name
             )
         }
-    }
-
-    // MARK: - 5. Bottom Actions & Journey Management
-    private var journeyBottomActions: some View {
-        VStack(spacing: 12) {
-            Button {
-                withAnimation(.spring(response: 0.35)) {
-                    hasStartedPlanning = true
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "slider.horizontal.3")
-                    Text("Review & Adjust Journey")
-                }
-                .font(.headline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .foregroundStyle(.white)
-                .background(AppTheme.accentGradient, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: Color.blue.opacity(0.25), radius: 8, x: 0, y: 4)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                showPlanGoalSelection = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "plus.circle.fill")
-                    Text("Plan a Specific Goal Now")
-                }
-                .font(.headline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .foregroundStyle(Color.accentColor)
-                .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            }
-            .buttonStyle(.plain)
-
-            // Delete Plan Completely & Start Fresh
-            Button(role: .destructive) {
-                showDeleteCompletePlanConfirmation = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "trash.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("Delete Plan Completely & Start Fresh")
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 50)
-                .foregroundStyle(.red)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.red.opacity(0.2), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
-
-            // Reset Journey Drafts Secondary Action
-            Button {
-                showResetJourneyConfirmation = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.counterclockwise")
-                    Text("Reset Journey Assumptions & Drafts")
-                }
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.top, 8)
     }
 
     // MARK: - Phase Content Switcher
