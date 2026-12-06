@@ -681,12 +681,16 @@ final class AppStateManager {
     private var currentNonce: String?
     
     /// Generates a cryptographically-secure random nonce string.
-    private static func randomNonce(length: Int = 32) -> String {
+    private static func randomNonce(length: Int = 32) throws -> String {
         precondition(length > 0)
         var randomBytes = [UInt8](repeating: 0, count: length)
         let errorCode = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
         guard errorCode == errSecSuccess else {
-            fatalError("Unable to generate nonce. SecRandomCopyBytes failed with OSStatus \(errorCode)")
+            throw NSError(
+                domain: NSOSStatusErrorDomain,
+                code: Int(errorCode),
+                userInfo: [NSLocalizedDescriptionKey: "Apple sign in could not be started. Please try again."]
+            )
         }
         let charset: [Character] = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
         return String(randomBytes.map { charset[Int($0) % charset.count] })
@@ -702,7 +706,13 @@ final class AppStateManager {
     /// Initiates the Sign in with Apple flow.
     func signInWithApple() {
         print("AppStateManager: signInWithApple() triggered")
-        let nonce = Self.randomNonce()
+        let nonce: String
+        do {
+            nonce = try Self.randomNonce()
+        } catch {
+            authError = error.localizedDescription
+            return
+        }
         currentNonce = nonce
         
         let appleIDProvider = ASAuthorizationAppleIDProvider()

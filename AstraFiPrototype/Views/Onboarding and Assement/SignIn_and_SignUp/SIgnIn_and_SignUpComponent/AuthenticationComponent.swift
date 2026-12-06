@@ -81,6 +81,7 @@ struct AuthPasswordField: View {
                     .font(.system(size: 17))
                     .foregroundColor(Color(uiColor: .systemGray2))
             }
+            .accessibilityLabel(showPassword ? "Hide password" : "Show password")
         }
         .padding(.horizontal, 16).padding(.vertical, 16)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -147,5 +148,6 @@ struct AuthAppleButton: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel("Continue with Apple")
     }
 }

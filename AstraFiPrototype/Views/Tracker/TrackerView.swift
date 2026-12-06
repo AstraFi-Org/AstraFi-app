@@ -123,6 +123,7 @@ private struct UpstoxHoldingsSyncBanner: View {
                     .font(.headline)
             }
             .buttonStyle(.bordered)
+            .accessibilityLabel("Refresh connected investments")
             .disabled(isSyncing)
         }
         .padding(14)

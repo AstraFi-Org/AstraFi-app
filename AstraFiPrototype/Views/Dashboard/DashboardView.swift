@@ -75,6 +75,10 @@ struct DashboardView: View {
                             }
                         }
                     }
+                    .accessibilityLabel("Notifications")
+                    .accessibilityValue(AstraNotificationManager.shared.unreadCount > 0
+                        ? "\(AstraNotificationManager.shared.unreadCount) unread"
+                        : "No unread notifications")
 
                     Button {
                         if appState.isAuthenticated {
@@ -95,6 +99,7 @@ struct DashboardView: View {
                                 .font(.system(size: 20, weight: .regular))
                         }
                     }
+                    .accessibilityLabel("Profile")
                 }
             }
         }
