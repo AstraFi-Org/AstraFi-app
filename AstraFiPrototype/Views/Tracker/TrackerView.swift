@@ -9,8 +9,9 @@ struct TrackerView: View {
     private let trackerHorizontalPadding: CGFloat = 16
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: AppTheme.auraInterCardSpacing + 2) {
+        GeometryReader { geometry in
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: AppTheme.auraInterCardSpacing + 2) {
                 NetWorthCard(
                     netWorth: viewModel.netWorth,
                     growthAmount: viewModel.growthAmount,
@@ -46,9 +47,11 @@ struct TrackerView: View {
                 TrackerLoansSection()
                 TrackerMoneyFlowSection()
                 TrackerFundAllocationSection(allocations: viewModel.fundAllocations)
+                }
+                .frame(width: max(0, geometry.size.width - trackerHorizontalPadding * 2), alignment: .leading)
+                .padding(.horizontal, trackerHorizontalPadding)
+                .padding(.bottom, 40)
             }
-            .padding(.horizontal, trackerHorizontalPadding)
-            .padding(.bottom, 40)
         }
         .navigationTitle("Tracker")
         .navigationBarTitleDisplayMode(.large)

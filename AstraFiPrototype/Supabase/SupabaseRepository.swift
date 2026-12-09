@@ -1295,7 +1295,7 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
     /// Uploads the user avatar to Supabase Storage ('avatars' bucket) and updates user metadata.
     func uploadAvatar(data: Data, userId: UUID) async throws -> URL? {
         guard let uiImage = UIImage(data: data),
-              let jpegData = uiImage.jpegData(compressionQuality: 0.8) else {
+              let jpegData = compactAvatarJPEG(from: uiImage) else {
             return nil
         }
 
@@ -1338,6 +1338,34 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         }
 
         return avatarURLString.flatMap { URL(string: $0) }
+    }
+
+    private func compactAvatarJPEG(from image: UIImage) -> Data? {
+        let sourceSize = image.size
+        let longestSide = max(sourceSize.width, sourceSize.height)
+        guard longestSide > 0 else { return nil }
+
+        let scale = min(1, 512 / longestSide)
+        let targetSize = CGSize(width: sourceSize.width * scale, height: sourceSize.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        let thumbnail = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+
+        for quality in [0.75, 0.6, 0.45, 0.3] {
+            if let data = thumbnail.jpegData(compressionQuality: quality), data.count <= 80_000 {
+                return data
+            }
+        }
+
+        let smallSize = CGSize(width: 256, height: 256)
+        let smallImage = UIGraphicsImageRenderer(size: smallSize).image { _ in
+            let aspectScale = min(smallSize.width / sourceSize.width, smallSize.height / sourceSize.height)
+            let drawSize = CGSize(width: sourceSize.width * aspectScale, height: sourceSize.height * aspectScale)
+            let origin = CGPoint(x: (smallSize.width - drawSize.width) / 2, y: (smallSize.height - drawSize.height) / 2)
+            image.draw(in: CGRect(origin: origin, size: drawSize))
+        }
+        return smallImage.jpegData(compressionQuality: 0.3)
     }
 
     /// Fetches the user avatar from Supabase Storage or user metadata.

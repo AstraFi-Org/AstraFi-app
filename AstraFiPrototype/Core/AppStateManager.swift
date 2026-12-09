@@ -599,10 +599,13 @@ final class AppStateManager {
     }
 
     func syncProfilePhotoToSupabaseIfNeeded() {
-        guard let localData = UserDefaults.standard.data(forKey: "profileImageData") else { return }
         Task {
-            if let session = try? await supabase.auth.session {
+            guard let session = try? await supabase.auth.session else { return }
+
+            if let localData = UserDefaults.standard.data(forKey: "profileImageData") {
                 _ = try? await SupabaseRepository.shared.uploadAvatar(data: localData, userId: session.user.id)
+            } else if let remoteData = await SupabaseRepository.shared.fetchAvatar(userId: session.user.id) {
+                UserDefaults.standard.set(remoteData, forKey: "profileImageData")
             }
         }
     }

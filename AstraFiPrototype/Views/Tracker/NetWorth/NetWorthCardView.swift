@@ -217,7 +217,7 @@ struct NetWorthCard: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    withAnimation(.easeInOut(duration: 0.24)) {
                         areScenarioControlsExpanded.toggle()
                     }
                 } label: {
@@ -284,14 +284,17 @@ struct NetWorthCard: View {
                             monthlyLoanPayment: monthlyEMI + extraLoanRepayment
                         )
                     }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .transition(.opacity)
                 }
             }
             .padding(14)
             .background(AppTheme.elevatedCardBackground)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
 
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .auraCardStyle(radius: 34)
         .sheet(isPresented: $showAddNetWorth) {
             AddNetWorthView()
@@ -1230,6 +1233,8 @@ private struct ProjectionSliderRow: View {
                 Text("\(value.toCurrency()) \(suffix == "/mo" ? "/ month" : suffix)")
                     .font(.auraCaption(size: 12, weight: .bold))
                     .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
 
             Slider(value: $value, in: range, step: step)

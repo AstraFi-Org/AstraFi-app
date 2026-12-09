@@ -383,7 +383,6 @@ struct DashboardView: View {
                             handlePriorityAction(item)
                         } label: {
                             ActionRow(
-                                icon: priorityIcon(for: item.parameter),
                                 color: priorityColor(for: item.parameter),
                                 title: item.title,
                                 subtitle: item.reason
@@ -416,16 +415,6 @@ struct DashboardView: View {
         }
     }
 
-    private func priorityIcon(for parameter: AssessmentParameter) -> String {
-        switch parameter {
-        case .insurance:      return "cross.case.fill"
-        case .investment:     return "chart.line.downtrend.xyaxis"
-        case .emergencyFund:  return "shield.lefthalf.filled"
-        case .liabilities:    return "creditcard.trianglebadge.exclamationmark"
-        case .vitals:         return "heart.text.square.fill"
-        }
-    }
-
     private func priorityColor(for parameter: AssessmentParameter) -> Color {
         switch parameter {
         case .insurance:      return Color(hex: "#FF453A")
@@ -437,22 +426,12 @@ struct DashboardView: View {
     }
     
     private struct ActionRow: View {
-        let icon: String
         let color: Color
         let title: String
         let subtitle: String
         
         var body: some View {
             HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(color.opacity(0.12))
-                        .frame(width: 42, height: 42)
-                    Image(systemName: icon)
-                        .foregroundStyle(color)
-                        .font(.system(size: 17))
-                }
-                
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.system(size: 14, weight: .semibold))

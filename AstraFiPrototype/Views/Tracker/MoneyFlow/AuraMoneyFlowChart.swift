@@ -15,7 +15,6 @@ struct AuraMoneyFlowChart: View {
     // MARK: Data model
     struct ChartEntry: Identifiable, Equatable {
         var id: String { "\(dateKey)-\(category)" }
-        let month: String
         let dateKey: String
         let category: String
         let amount: Double      // positive = income, negative = expense
@@ -29,27 +28,26 @@ struct AuraMoneyFlowChart: View {
 
         for key in keys {
             let snap = cashflowSnapshot(for: key, in: snapshots)
-            let lbl = monthLabel(for: key)
 
             if snap.incomeSources.isEmpty {
-                data.append(.init(month: lbl, dateKey: key,
+                data.append(.init(dateKey: key,
                                   category: "Income",
                                   amount: snap.totalIncome.safeFinite, isIncome: true))
             } else {
                 for item in snap.incomeSources {
-                    data.append(.init(month: lbl, dateKey: key,
+                    data.append(.init(dateKey: key,
                                       category: item.name,
                                       amount: item.amount.safeFinite, isIncome: true))
                 }
             }
             
             if snap.expenseSources.isEmpty {
-                data.append(.init(month: lbl, dateKey: key,
+                data.append(.init(dateKey: key,
                                   category: "Expenses",
                                   amount: -snap.totalExpenses.safeFinite, isIncome: false))
             } else {
                 for item in snap.expenseSources {
-                    data.append(.init(month: lbl, dateKey: key,
+                    data.append(.init(dateKey: key,
                                       category: item.name,
                                       amount: -item.amount.safeFinite, isIncome: false))
                 }
@@ -64,84 +62,65 @@ struct AuraMoneyFlowChart: View {
     }
 
     private var uniqueMonths: [String] {
-        // preserve insertion order
-        var seen = Set<String>()
-        return chartData.compactMap { seen.insert($0.month).inserted ? $0.month : nil }
+        Array(Set(chartData.map(\.dateKey))).sorted()
     }
 
     private func totalIncome(_ month: String) -> Double {
-        chartData.filter { $0.month == month && $0.isIncome }.map { $0.amount.safeFinite }.reduce(0, +)
+        chartData.filter { $0.dateKey == month && $0.isIncome }.map { $0.amount.safeFinite }.reduce(0, +)
     }
     private func totalExpense(_ month: String) -> Double {
-        abs(chartData.filter { $0.month == month && !$0.isIncome }.map { $0.amount.safeFinite }.reduce(0, +))
+        abs(chartData.filter { $0.dateKey == month && !$0.isIncome }.map { $0.amount.safeFinite }.reduce(0, +))
     }
     private func netSaving(_ month: String) -> Double {
         totalIncome(month) - totalExpense(month)
     }
 
     private func visibleMonthKeys(snapshots: [String: CashflowEntry]) -> [String] {
-        let calendar = Calendar.current
-        let now = Date()
-        let currentYear = calendar.component(.year, from: now)
-        let currentMonth = calendar.component(.month, from: now)
-        let profileStart = profile.createdAt ?? snapshotStartDate(snapshots: snapshots) ?? now
-        let signupYear = calendar.component(.year, from: profileStart)
-        let signupMonth = calendar.component(.month, from: profileStart)
-        let snapshotMonth = snapshotStartDate(snapshots: snapshots).flatMap { date -> Int? in
-            calendar.component(.year, from: date) == currentYear ? calendar.component(.month, from: date) : nil
-        }
-        let startMonth = signupYear == currentYear
-            ? min(signupMonth, snapshotMonth ?? signupMonth)
-            : 1
+        let current = Calendar.current.dateComponents([.year, .month], from: Date())
+        guard let year = current.year, let month = current.month else { return snapshots.keys.sorted() }
+        let currentKey = monthKey(year: year, month: month)
 
-        guard startMonth <= currentMonth else {
-            return [monthKey(year: currentYear, month: currentMonth)]
+        var keys = snapshots.keys.filter(isValidMonthKey).sorted()
+        if (profile.cashflowData?.total ?? 0) > 0, !keys.contains(currentKey) {
+            keys.append(currentKey)
+            keys.sort()
         }
-
-        return (startMonth...currentMonth).map { monthKey(year: currentYear, month: $0) }
+        return keys
     }
 
-    private func snapshotStartDate(snapshots: [String: CashflowEntry]) -> Date? {
-        guard let firstKey = snapshots.keys.sorted().first else { return nil }
-        var components = firstKey.split(separator: "-").compactMap { Int($0) }
-        guard components.count >= 2 else { return nil }
-        components[1] = max(1, min(12, components[1]))
-        return Calendar.current.date(from: DateComponents(year: components[0], month: components[1], day: 1))
+    private func isValidMonthKey(_ key: String) -> Bool {
+        let parts = key.split(separator: "-")
+        guard parts.count == 2,
+              let year = Int(parts[0]), year > 0,
+              let month = Int(parts[1]) else { return false }
+        return (1...12).contains(month)
     }
 
     private func cashflowSnapshot(for key: String, in snapshots: [String: CashflowEntry]) -> CashflowEntry {
         if let exact = snapshots[key] {
             return exact
         }
-
-        if let previousKey = snapshots.keys.sorted().last(where: { $0 < key }),
-           let previous = snapshots[previousKey] {
-            return previous
-        }
-
-        if let current = profile.cashflowData {
-            return current
-        }
-
-        var fallback = CashflowEntry()
-        let income = profile.basicDetails.monthlyIncomeAfterTax > 0
-            ? profile.basicDetails.monthlyIncomeAfterTax
-            : profile.basicDetails.monthlyIncome
-        if income > 0 {
-            fallback.incomeSources = [.init(name: "Income", amount: income)]
-        }
-        if profile.basicDetails.monthlyExpenses > 0 {
-            fallback.expenseSources = [.init(name: "Expenses", amount: profile.basicDetails.monthlyExpenses)]
-        }
-        return fallback
+        return profile.cashflowData ?? CashflowEntry()
     }
 
     private func monthLabel(for key: String) -> String {
-        let months = ["Jan","Feb","Mar","Apr","May","Jun",
-                      "Jul","Aug","Sep","Oct","Nov","Dec"]
         let parts = key.split(separator: "-")
-        guard parts.count >= 2, let parsedMonth = Int(parts[1]) else { return months[0] }
-        return months[max(0, min(11, parsedMonth - 1))]
+        guard parts.count == 2,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]), (1...12).contains(month) else { return key }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMMM yyyy"
+        let date = Calendar.current.date(from: DateComponents(year: year, month: month, day: 1)) ?? Date()
+        return formatter.string(from: date)
+    }
+
+    private func monthAxisLabel(for key: String) -> String {
+        let parts = key.split(separator: "-")
+        guard parts.count == 2,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]), (1...12).contains(month) else { return key }
+        let shortMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        return "\(shortMonths[month - 1]) '\(String(year).suffix(2))"
     }
 
     static func calculateGrowth(profile: AstraUserProfile) -> (pct: Double, up: Bool)? {
@@ -188,20 +167,16 @@ struct AuraMoneyFlowChart: View {
     var body: some View {
         VStack(spacing: 0) {
             // ── Chart
-            if uniqueMonths.count > 6 {
-                ScrollView(.horizontal, showsIndicators: false) {
+            GeometryReader { geometry in
+                let contentWidth = max(geometry.size.width, CGFloat(uniqueMonths.count) * 116)
+                ScrollView(.horizontal, showsIndicators: uniqueMonths.count > 3) {
                     chartView
-                        .frame(width: CGFloat(uniqueMonths.count) * 54)
+                        .frame(width: contentWidth, height: 220)
                 }
-                .frame(height: 220)
-                .padding(.horizontal, 12)
-                .padding(.top, 16)
-            } else {
-                chartView
-                    .frame(height: 220)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 16)
             }
+            .frame(height: 220)
+            .padding(.horizontal, 12)
+            .padding(.top, 16)
 
             // ── Bottom: tooltip or legend
             Group {
@@ -231,11 +206,11 @@ struct AuraMoneyFlowChart: View {
         Chart {
             ForEach(chartData) { entry in
                 BarMark(
-                    x: .value("Month", entry.month),
+                    x: .value("Month", entry.dateKey),
                     y: .value("Amount", entry.amount)
                 )
                 .foregroundStyle(barColor(for: entry))
-                .opacity(selectedMonth == nil || selectedMonth == entry.month ? 1 : 0.35)
+                .opacity(selectedMonth == nil || selectedMonth == entry.dateKey ? 1 : 0.35)
                 .cornerRadius(4)
             }
 
@@ -256,9 +231,13 @@ struct AuraMoneyFlowChart: View {
         .chartXSelection(value: $selectedMonth)
         .chartXAxis {
             AxisMarks { val in
-                AxisValueLabel()
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.secondary)
+                    AxisValueLabel {
+                        if let key = val.as(String.self) {
+                            Text(monthAxisLabel(for: key))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
             }
         }
         .chartYAxis {
@@ -306,7 +285,7 @@ struct AuraMoneyFlowChart: View {
 
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(month)
+                Text(monthLabel(for: month))
                     .font(.system(size: 13, weight: .bold))
                 Text("Net saved: \(net >= 0 ? "+" : "")\(shortAmount(net))")
                     .font(.system(size: 11))
