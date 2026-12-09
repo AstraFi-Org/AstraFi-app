@@ -91,26 +91,49 @@ struct ParameterExplainDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(result.parameter.title)
-                        .font(.title2.bold())
-                    Text(result.displayScore)
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
-                        .foregroundStyle(statusColor)
-                    Text(result.statusTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(statusColor)
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: FinancialHealthUIStyle.icon(for: result.parameter))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(FinancialHealthUIStyle.accent(for: result.parameter))
+                            .frame(width: 42, height: 42)
+                            .background(FinancialHealthUIStyle.accent(for: result.parameter).opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(result.parameter.title)
+                                .font(.headline)
+                            Text(result.statusTitle)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(statusColor)
+                        }
+                        Spacer(minLength: 8)
+                        Text(result.displayScore)
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .foregroundStyle(statusColor)
+                    }
                 }
+                .padding(16)
+                .background(AppTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 1))
 
                 section("What we found") {
-                    ForEach(result.metrics) { metric in
-                        HStack {
-                            Text(metric.label).foregroundStyle(.secondary)
-                            Spacer()
-                            Text(metric.value).fontWeight(.semibold)
+                    ForEach(Array(result.metrics.enumerated()), id: \.element.id) { index, metric in
+                        VStack(spacing: 10) {
+                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                Text(metric.label)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 8)
+                                Text(metric.value)
+                                    .fontWeight(.semibold)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            .font(.subheadline)
+
+                            if index < result.metrics.count - 1 {
+                                Divider()
+                            }
                         }
-                        .font(.subheadline)
                     }
                 }
 
@@ -158,7 +181,9 @@ struct ParameterExplainDetailView: View {
                     .padding(.top, 6)
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 28)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle(result.parameter.title)
@@ -178,6 +203,7 @@ struct ParameterExplainDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(AppTheme.cardBackground)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 1))
         }
     }
 }

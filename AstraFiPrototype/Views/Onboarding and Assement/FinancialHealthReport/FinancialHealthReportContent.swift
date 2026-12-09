@@ -60,16 +60,6 @@ struct FinancialHealthReportContent: View {
             }
 
             Group {
-                ForEach(orderedParameters) { result in
-                    ReportSectionTitle(result.parameter.title)
-                    ParameterHealthCard(result: result) {
-                        onAction(result.actionDestination)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 6)
-                    .onTapGesture { onSelectParameter(result.parameter) }
-                }
-
                 if !report.whatIfScenarios.isEmpty {
                     WhatIfScoreSection(currentScore: report.overallScoreInt, scenarios: report.whatIfScenarios)
                 }
@@ -101,11 +91,6 @@ struct FinancialHealthReportContent: View {
                 .padding(.bottom, 20)
             }
         }
-    }
-
-    private var orderedParameters: [FinancialHealthParameterResult] {
-        let order: [AssessmentParameter] = [.vitals, .liabilities, .emergencyFund, .investment, .insurance]
-        return order.compactMap { report.result(for: $0) }
     }
 
     private func scoreChangeCard(change: Int, previous: Int) -> some View {
