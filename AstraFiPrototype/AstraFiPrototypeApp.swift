@@ -64,6 +64,14 @@ struct AstraFiPrototypeApp: App {
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .background {
+                        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "FlushProfileSync")
+                        Task {
+                            await appState.flushPendingSyncToSupabase()
+                            if bgTask != .invalid {
+                                UIApplication.shared.endBackgroundTask(bgTask)
+                            }
+                        }
+
                         let biometricEnabled = UserDefaults.standard.bool(forKey: "securityBiometricUnlockEnabled")
                         let requireOnLaunch = UserDefaults.standard.object(forKey: "securityRequireUnlockOnLaunch") as? Bool ?? true
 

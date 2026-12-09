@@ -246,11 +246,20 @@ struct BasicDetailView: View {
             InvestmentQuestionView(data: data, onSaveComplete: onSaveComplete)
         }
         .onAppear {
-            if mode == .onboarding, data.name.isEmpty, !appState.tempName.isEmpty {
-                data.name = appState.tempName
+            if mode == .onboarding, data.name.isEmpty {
+                if !appState.tempName.isEmpty {
+                    data.name = appState.tempName
+                } else if let profileName = appState.currentProfile?.basicDetails.name,
+                          !profileName.isEmpty, profileName != "User", !profileName.contains("@") {
+                    data.name = profileName
+                }
             }
             if mode == .onboarding {
-                data.email = appState.tempEmail
+                if !appState.tempEmail.isEmpty {
+                    data.email = appState.tempEmail
+                } else if data.email.isEmpty, let profileEmail = appState.currentProfile?.signUp.email {
+                    data.email = profileEmail
+                }
                 data.password = appState.tempPassword
             }
             if mode == .update {

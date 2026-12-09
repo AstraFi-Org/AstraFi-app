@@ -183,7 +183,7 @@ struct SignUpView: View {
                     .padding(.bottom, 16)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .top, spacing: 10) {
+                        HStack(alignment: .center, spacing: 10) {
                             Button { agreedToTerms.toggle() } label: {
                                 Image(systemName: agreedToTerms
                                       ? "checkmark.square.fill" : "square")
@@ -194,29 +194,23 @@ struct SignUpView: View {
                                             : AnyShapeStyle(Color(uiColor: .systemGray3))
                                     )
                             }
-                            HStack(spacing: 0) {
-                                Text("I agree to all the ")
-                                    .font(.system(size: 14)).foregroundColor(.primary)
-                                Button("Terms & Conditions") {
-                                    showTermsSheet = true
-                                }
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(brandGradient)
-                                    .underline()
-                                Text(" and ")
-                                    .font(.system(size: 14)).foregroundColor(.primary)
-                                Button("Privacy Policy") {
-                                    showPrivacyPolicy = true
-                                }
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(brandGradient)
-                                    .underline()
-                                Text(". *")
-                                    .font(.system(size: 14)).foregroundColor(.primary)
-                            }
+                            Text(termsAttributedString)
+                                .font(.system(size: 14))
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .environment(\.openURL, OpenURLAction { url in
+                                    if url.host == "terms" {
+                                        showTermsSheet = true
+                                        return .handled
+                                    } else if url.host == "privacy" {
+                                        showPrivacyPolicy = true
+                                        return .handled
+                                    }
+                                    return .systemAction
+                                })
                         }
                         Text("*You must agree to the Terms & Conditions and Privacy Policy to continue.")
-                            .font(.system(size: 12)).foregroundColor(.primary)
+                            .font(.system(size: 12)).foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.bottom, 28)
@@ -305,6 +299,23 @@ struct SignUpView: View {
         }
     }
     
+    private var termsAttributedString: AttributedString {
+        var text = AttributedString("I agree to all the Terms & Conditions and Privacy Policy. *")
+        let linkColor = Color(hex: "#007AFF")
+
+        if let termsRange = text.range(of: "Terms & Conditions") {
+            text[termsRange].link = URL(string: "astrafi://terms")
+            text[termsRange].foregroundColor = linkColor
+            text[termsRange].underlineStyle = .single
+        }
+        if let privacyRange = text.range(of: "Privacy Policy") {
+            text[privacyRange].link = URL(string: "astrafi://privacy")
+            text[privacyRange].foregroundColor = linkColor
+            text[privacyRange].underlineStyle = .single
+        }
+        return text
+    }
+
     private func validateInput() -> String? {
         var errors: [String] = []
 

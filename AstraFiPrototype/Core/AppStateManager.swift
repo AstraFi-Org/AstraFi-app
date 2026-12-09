@@ -11,6 +11,99 @@ final class AppStateManager {
 
     private var isSyncing = false
     private var profileSyncTask: Task<Void, Never>?
+    private var activeUserID: UUID?
+    private var isHydratingAccountState = false
+    private var hasPendingRemoteSync = false
+    private var hasConfirmedRemoteProfileRow = false
+
+    private struct UserAccountCache: Codable {
+        var profile: AstraUserProfile?
+        var savedPlans: [InvestmentPlanModel]
+        var completedPlanActionIDs: [String]
+        var isAssessmentSkipped: Bool
+        var pendingRemoteSync: Bool
+        var updatedAt: Date
+    }
+
+    private func accountCacheURL(for userID: UUID) -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("AstraFiUserCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(userID.uuidString).json")
+    }
+
+    private func loadUserAccountCache(for userID: UUID) -> UserAccountCache? {
+        guard let url = accountCacheURL(for: userID),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(UserAccountCache.self, from: data)
+    }
+
+    private func persistLocalAccountCache(pendingRemoteSync overridePending: Bool? = nil) {
+        guard !isHydratingAccountState, let userID = activeUserID else { return }
+        if let overridePending {
+            hasPendingRemoteSync = overridePending
+        } else {
+            hasPendingRemoteSync = true
+        }
+        guard let url = accountCacheURL(for: userID) else { return }
+        let payload = UserAccountCache(
+            profile: currentProfile,
+            savedPlans: savedPlans,
+            completedPlanActionIDs: Array(completedPlanActionIDs).sorted(),
+            isAssessmentSkipped: isAssessmentSkipped,
+            pendingRemoteSync: hasPendingRemoteSync,
+            updatedAt: Date()
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private struct AuthHydrationResult {
+        let hadSavedProfile: Bool
+        let remoteFetchFailed: Bool
+        let errorMessage: String?
+    }
+
+    private func ensureAuthenticatedProfile(emailHint: String = "", nameHint: String = "User") {
+        guard currentProfile == nil, isAuthenticated else { return }
+        let existingCache = activeUserID.flatMap { loadUserAccountCache(for: $0) }
+        if let cached = existingCache?.profile {
+            currentProfile = cached
+        } else {
+            setupEmptyProfile(name: nameHint, email: emailHint)
+        }
+    }
+
+    func markDashboardExplored() {
+        isAssessmentSkipped = true
+        ensureAuthenticatedProfile()
+        if !hasConfirmedRemoteProfileRow || hasPendingRemoteSync {
+            syncProfile()
+        }
+    }
+
+    private func persistMutationToSupabase(_ operation: @escaping @MainActor (UUID, AstraUserProfile) async throws -> Void) {
+        guard let profile = currentProfile else { return }
+        persistLocalAccountCache(pendingRemoteSync: true)
+        Task {
+            do {
+                let session = try await supabase.auth.session
+                if !hasConfirmedRemoteProfileRow {
+                    try await SupabaseRepository.shared.saveUserProfile(profile, userId: session.user.id)
+                    hasConfirmedRemoteProfileRow = true
+                }
+                try await operation(session.user.id, profile)
+                hasPendingRemoteSync = false
+                persistLocalAccountCache(pendingRemoteSync: false)
+            } catch {
+                print("⚠️ [SUPABASE] mutation sync failed: \(error) — scheduling full sync")
+                syncProfile()
+            }
+        }
+    }
 
     // The current Supabase profile schema stores the emergency-fund total but not
     // its composition. Keep the composition per signed-in user so a profile reload
@@ -41,7 +134,11 @@ final class AppStateManager {
     }
     
     var isLoading: Bool = true
-    var isAssessmentSkipped: Bool = false
+    var isAssessmentSkipped: Bool = false {
+        didSet {
+            persistLocalAccountCache()
+        }
+    }
     var isLockedByBiometric: Bool = false
     
     struct PendingGuestAssessment {
@@ -279,7 +376,11 @@ final class AppStateManager {
     var showPostAuthOnboarding: Bool = false
 
     var showPersonalizedHealthPlan: Bool = false
-    var completedPlanActionIDs: Set<String> = []
+    var completedPlanActionIDs: Set<String> = [] {
+        didSet {
+            persistLocalAccountCache()
+        }
+    }
     
     var requiresMFAChallenge: Bool = false
     var mfaFactorId: String? = nil
@@ -289,8 +390,16 @@ final class AppStateManager {
     var tempPassword: String = ""
     var forgotPasswordEmail: String = ""
     
-    var currentProfile: AstraUserProfile?
-    var savedPlans: [InvestmentPlanModel] = []
+    var currentProfile: AstraUserProfile? {
+        didSet {
+            persistLocalAccountCache()
+        }
+    }
+    var savedPlans: [InvestmentPlanModel] = [] {
+        didSet {
+            persistLocalAccountCache()
+        }
+    }
 
     func hasCompletedMonthlyAssessment(asOf date: Date = Date()) -> Bool {
         guard let profile = currentProfile else { return false }
@@ -314,9 +423,15 @@ final class AppStateManager {
         } else {
             savedPlans.append(plan)
         }
+        persistLocalAccountCache(pendingRemoteSync: true)
         Task {
-            if let session = try? await supabase.auth.session {
-                try? await SupabaseRepository.shared.savePlan(plan, userId: session.user.id)
+            do {
+                let session = try await supabase.auth.session
+                await SupabaseRepository.shared.ensureUserRecord(userId: session.user.id, email: session.user.email)
+                try await SupabaseRepository.shared.savePlan(plan, userId: session.user.id)
+                persistLocalAccountCache(pendingRemoteSync: false)
+            } catch {
+                print("⚠️ [SUPABASE] savePlan failed: \(error)")
             }
         }
     }
@@ -324,11 +439,15 @@ final class AppStateManager {
     func followPlan(_ plan: InvestmentPlanModel) {
         if let index = savedPlans.firstIndex(where: { $0.id == plan.id || $0.name == plan.name }) {
             savedPlans[index].isFollowed = true
+            let updatedPlan = savedPlans[index]
+            persistLocalAccountCache(pendingRemoteSync: true)
             Task {
-                if (try? await supabase.auth.session) != nil {
-                    try? await SupabaseRepository.shared.updatePlanFollowStatus(
-                        planId: savedPlans[index].id, isFollowed: true
-                    )
+                do {
+                    let session = try await supabase.auth.session
+                    try await SupabaseRepository.shared.savePlan(updatedPlan, userId: session.user.id)
+                    persistLocalAccountCache(pendingRemoteSync: false)
+                } catch {
+                    print("⚠️ [SUPABASE] followPlan failed: \(error)")
                 }
             }
         } else {
@@ -341,11 +460,15 @@ final class AppStateManager {
     func unfollowPlan(_ plan: InvestmentPlanModel) {
         if let index = savedPlans.firstIndex(where: { $0.id == plan.id }) {
             savedPlans[index].isFollowed = false
+            let updatedPlan = savedPlans[index]
+            persistLocalAccountCache(pendingRemoteSync: true)
             Task {
-                if (try? await supabase.auth.session) != nil {
-                    try? await SupabaseRepository.shared.updatePlanFollowStatus(
-                        planId: plan.id, isFollowed: false
-                    )
+                do {
+                    let session = try await supabase.auth.session
+                    try await SupabaseRepository.shared.savePlan(updatedPlan, userId: session.user.id)
+                    persistLocalAccountCache(pendingRemoteSync: false)
+                } catch {
+                    print("⚠️ [SUPABASE] unfollowPlan failed: \(error)")
                 }
             }
         }
@@ -358,9 +481,14 @@ final class AppStateManager {
             savedPlans.append(plan)
         }
 
+        persistLocalAccountCache(pendingRemoteSync: true)
         Task {
-            if let session = try? await supabase.auth.session {
-                try? await SupabaseRepository.shared.savePlan(plan, userId: session.user.id)
+            do {
+                let session = try await supabase.auth.session
+                try await SupabaseRepository.shared.savePlan(plan, userId: session.user.id)
+                persistLocalAccountCache(pendingRemoteSync: false)
+            } catch {
+                print("⚠️ [SUPABASE] updatePlan failed: \(error)")
             }
         }
     }
@@ -379,6 +507,7 @@ final class AppStateManager {
     }
 
     func saveAssessmentToHistory(score: Int, status: String, insights: [String], assessmentInsights: FinancialAssessmentInsights? = nil) {
+        ensureAuthenticatedProfile()
         guard var profile = currentProfile else { return }
         let now = Date()
         let cal = Calendar.current
@@ -417,13 +546,11 @@ final class AppStateManager {
         }
 
         currentProfile = profile
-        Task {
-            if let session = try? await supabase.auth.session {
-                for dupID in duplicateIDsToDelete {
-                    _ = try? await SupabaseRepository.shared.deleteHealthAssessment(dupID)
-                }
-                _ = try? await SupabaseRepository.shared.saveHealthAssessment(savedAssessment, userId: session.user.id)
+        persistMutationToSupabase { userID, _ in
+            for dupID in duplicateIDsToDelete {
+                _ = try? await SupabaseRepository.shared.deleteHealthAssessment(dupID)
             }
+            try await SupabaseRepository.shared.saveHealthAssessment(savedAssessment, userId: userID)
         }
     }
 
@@ -436,6 +563,7 @@ final class AppStateManager {
     }
 
     func syncProfile() {
+        persistLocalAccountCache(pendingRemoteSync: true)
         profileSyncTask?.cancel()
         profileSyncTask = Task { [weak self] in
             do {
@@ -444,13 +572,26 @@ final class AppStateManager {
                 return
             }
 
-            guard !Task.isCancelled, let self, let profile = self.currentProfile,
-                  let session = try? await supabase.auth.session else { return }
-            do {
-                try await SupabaseRepository.shared.syncFullProfile(profile, userId: session.user.id)
-            } catch {
-                print("Supabase profile sync failed: \(error)")
+            guard !Task.isCancelled, let self else { return }
+            await self.flushPendingSyncToSupabase(force: true)
+        }
+    }
+
+    func flushPendingSyncToSupabase(force: Bool = false) async {
+        guard force || hasPendingRemoteSync else { return }
+        guard let profile = currentProfile else { return }
+        do {
+            let session = try await supabase.auth.session
+            activeUserID = session.user.id
+            try await SupabaseRepository.shared.syncFullProfile(profile, userId: session.user.id)
+            for plan in savedPlans {
+                try? await SupabaseRepository.shared.savePlan(plan, userId: session.user.id)
             }
+            hasConfirmedRemoteProfileRow = true
+            hasPendingRemoteSync = false
+            persistLocalAccountCache(pendingRemoteSync: false)
+        } catch {
+            print("Supabase profile sync failed: \(error)")
         }
     }
 
@@ -555,10 +696,21 @@ final class AppStateManager {
                 needsMFA = false
             }
 
-            // ── Step 3: Dismiss splash with minimal auth state ────────────────
-            // Profile and plans are loaded in the background below.
+            // ── Step 3: Dismiss splash with cached user state if available ────
+            let localCache = loadUserAccountCache(for: session.user.id)
             await keepLaunchSplashVisible(from: startTime)
             await MainActor.run {
+                self.isHydratingAccountState = true
+                self.activeUserID = session.user.id
+                if let localCache {
+                    if let cachedProfile = localCache.profile {
+                        self.currentProfile = cachedProfile
+                    }
+                    self.savedPlans = localCache.savedPlans
+                    self.completedPlanActionIDs = Set(localCache.completedPlanActionIDs)
+                    self.isAssessmentSkipped = localCache.isAssessmentSkipped
+                    self.hasPendingRemoteSync = localCache.pendingRemoteSync
+                }
                 self.isAuthenticated = true
                 self.hasCompletedOnboarding = true
                 self.showDashboard = true
@@ -570,47 +722,25 @@ final class AppStateManager {
                 if biometricEnabled && requireOnLaunch {
                     self.isLockedByBiometric = true
                 }
+                self.isHydratingAccountState = false
                 self.isLoading = false  // ← splash dismissed here
+            }
+            if localCache?.profile != nil {
+                recalculateFinancials()
             }
             print("⏱️ [STARTUP] splash dismissed in \(String(format: "%.2f", Date().timeIntervalSince(startTime)))s")
 
-            // ── Step 4: Fetch profile + plans in the background ───────────────
-            // These network requests must NOT block the splash screen.
+            // ── Step 4: Reconcile profile + plans with Supabase in background ─
             Task {
-                async let profileResult = SupabaseRepository.shared.fetchFullProfile(userId: session.user.id)
-                async let plansResult  = SupabaseRepository.shared.fetchSavedPlans(userId: session.user.id)
+                _ = await self.hydrateAuthenticatedSession(session: session)
 
-                let profile = try? await profileResult
-                let plans   = try? await plansResult
-
-                await MainActor.run {
-                    if let plans {
-                        self.savedPlans = plans
-                    }
-                    if var p = profile {
-                        p.createdAt = session.user.createdAt
-                        if p.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
-                            p.signUp.email = email
-                        }
-                        // Deduplicate any stale duplicate entities that may already be in Supabase
-                        p.goals        = p.goals.deduplicated()
-                        p.investments  = p.investments.deduplicated()
-                        p.loans        = p.loans.deduplicated()
-                        p.insurances   = p.insurances.deduplicated()
-                        p.monthlyHealthAssessments = p.monthlyHealthAssessments.deduplicatedByMonth()
-                        self.applySavedEmergencyFundComposition(to: &p, userID: session.user.id)
-                        self.currentProfile = p
-                    }
-                }
-                if profile != nil { recalculateFinancials() }
-                
                 // Sync profile photo with Supabase
                 if let localData = UserDefaults.standard.data(forKey: "profileImageData") {
                     _ = try? await SupabaseRepository.shared.uploadAvatar(data: localData, userId: session.user.id)
                 } else if let remoteData = await SupabaseRepository.shared.fetchAvatar(userId: session.user.id) {
                     UserDefaults.standard.set(remoteData, forKey: "profileImageData")
                 }
-                
+
                 print("⏱️ [STARTUP] background profile load done in \(String(format: "%.2f", Date().timeIntervalSince(startTime)))s")
             }
 
@@ -668,27 +798,10 @@ final class AppStateManager {
                 isAuthLoading = false
                 return false
             }
-            _ = try? await supabase.from("users").insert([
-                "id": session.user.id.uuidString,
-                "email": email
-            ]).execute()
-            
             tempName = name
             tempEmail = email
             tempPassword = password
-            setupEmptyProfile(name: name, email: email, createdAt: session.user.createdAt)
-            
-            // After successful sign up — load existing data if any
-            if let profile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id) {
-                var sanitizedProfile = profile
-                sanitizedProfile.createdAt = session.user.createdAt
-                if sanitizedProfile.signUp.email.isEmpty, let sessionEmail = session.user.email, !sessionEmail.isEmpty {
-                    sanitizedProfile.signUp.email = sessionEmail
-                }
-                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
-                self.currentProfile = sanitizedProfile
-                recalculateFinancials()
-            }
+            _ = await hydrateAuthenticatedSession(session: session, preferredDisplayName: name)
             
             isAuthLoading = false
             return true
@@ -813,85 +926,46 @@ final class AppStateManager {
                 )
                 print("AppStateManager: Supabase sign in succeeded for user: \(session.user.id)")
                 
-                // Try to insert user record (will silently fail if already exists)
-                _ = try? await supabase.from("users").insert([
-                    "id": session.user.id.uuidString,
-                    "email": session.user.email ?? ""
-                ]).execute()
-                
-                // A missing profile does not mean this is a new account. Apple can
-                // authenticate an existing user whose profile row has not yet loaded
-                // (or was never created), so use the auth account creation time to
-                // decide whether to show first-run onboarding.
                 let accountAge = Date().timeIntervalSince(session.user.createdAt)
                 let isNewAppleAccount = abs(accountAge) < 120
-                let existingProfile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id)
+                let fullName = [appleIDCredential.fullName?.givenName, appleIDCredential.fullName?.familyName]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let preferredName = (fullName.isEmpty || fullName.contains("@")) ? nil : fullName
 
-                if let profile = existingProfile {
-                    print("AppStateManager: Found existing profile for user")
-                    var sanitizedProfile = profile
-                    sanitizedProfile.createdAt = session.user.createdAt
-                    if sanitizedProfile.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
-                        sanitizedProfile.signUp.email = email
-                    }
-                    sanitizedProfile.goals = sanitizedProfile.goals.deduplicated()
-                    sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
-                    sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
-                    sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
-                    sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
-                    self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
-                    self.currentProfile = sanitizedProfile
-                    recalculateFinancials()
-                    isAuthenticated = true
-                    hasCompletedOnboarding = true
-                    isGuest = false
-                    
-                    if let pending = self.pendingGuestAssessment {
-                        self.linkGuestAssessmentAndSave(
-                            data: pending.data,
-                            score: pending.score,
-                            status: pending.status,
-                            insights: pending.insights,
-                            assessmentInsights: pending.assessmentInsights
-                        )
-                        self.pendingGuestAssessment = nil
-                    } else {
-                        showPostAuthOnboarding = false
-                        showDashboard = true
-                    }
-                } else {
-                    print("AppStateManager: No profile found; Apple account is \(isNewAppleAccount ? "new" : "returning")")
-                    // Build display name from Apple credential if available
-                    let fullName = [appleIDCredential.fullName?.givenName, appleIDCredential.fullName?.familyName]
-                        .compactMap { $0 }
-                        .joined(separator: " ")
-                    let displayName = (fullName.isEmpty || fullName.contains("@")) ? "User" : fullName
-                    
-                    setupEmptyProfile(name: displayName, email: session.user.email ?? "", createdAt: session.user.createdAt)
-                    isAuthenticated = true
-                    hasCompletedOnboarding = true
-                    isGuest = false
-                    
-                    if let pending = self.pendingGuestAssessment {
-                        self.linkGuestAssessmentAndSave(
-                            data: pending.data,
-                            score: pending.score,
-                            status: pending.status,
-                            insights: pending.insights,
-                            assessmentInsights: pending.assessmentInsights
-                        )
-                        self.pendingGuestAssessment = nil
-                    } else if isNewAppleAccount {
-                        showPostAuthOnboarding = true
-                        showDashboard = false
-                    } else {
-                        showPostAuthOnboarding = false
-                        showDashboard = true
-                    }
+                let hydration = await hydrateAuthenticatedSession(
+                    session: session,
+                    preferredDisplayName: preferredName
+                )
+                if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                    authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
+                    isAuthLoading = false
+                    appleSignInDelegate = nil
+                    currentNonce = nil
+                    return
                 }
-                
-                if let plans = try? await SupabaseRepository.shared.fetchSavedPlans(userId: session.user.id) {
-                    self.savedPlans = plans
+
+                isAuthenticated = true
+                hasCompletedOnboarding = true
+                isGuest = false
+                syncProfilePhotoToSupabaseIfNeeded()
+
+                if let pending = self.pendingGuestAssessment {
+                    self.linkGuestAssessmentAndSave(
+                        data: pending.data,
+                        score: pending.score,
+                        status: pending.status,
+                        insights: pending.insights,
+                        assessmentInsights: pending.assessmentInsights
+                    )
+                    self.pendingGuestAssessment = nil
+                } else if hydration.hadSavedProfile || !isNewAppleAccount {
+                    showPostAuthOnboarding = false
+                    showDashboard = true
+                } else {
+                    showPostAuthOnboarding = true
+                    showDashboard = false
                 }
                 
             } catch {
@@ -935,62 +1009,35 @@ final class AppStateManager {
                 }
             }
             
-            if let profile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id) {
-                var sanitizedProfile = profile
-                sanitizedProfile.createdAt = session.user.createdAt
-                if sanitizedProfile.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
-                    sanitizedProfile.signUp.email = email
-                }
-                sanitizedProfile.goals = sanitizedProfile.goals.deduplicated()
-                sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
-                sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
-                sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
-                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
-                self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
-                self.currentProfile = sanitizedProfile
-                recalculateFinancials()
-                
-                isAuthenticated = true
-                hasCompletedOnboarding = true
-                isGuest = false
-                
-                if let pending = pendingGuestAssessment {
-                    linkGuestAssessmentAndSave(
-                        data: pending.data,
-                        score: pending.score,
-                        status: pending.status,
-                        insights: pending.insights,
-                        assessmentInsights: pending.assessmentInsights
-                    )
-                    pendingGuestAssessment = nil
-                } else {
-                    showPostAuthOnboarding = false
-                    showDashboard = true
-                }
-            } else {
-                let resolvedName = resolveUserName(from: session.user)
-                setupEmptyProfile(name: resolvedName, email: session.user.email ?? "", createdAt: session.user.createdAt)
-                
-                isAuthenticated = true
-                hasCompletedOnboarding = true
-                isGuest = false
-                
-                if let pending = pendingGuestAssessment {
-                    linkGuestAssessmentAndSave(
-                        data: pending.data,
-                        score: pending.score,
-                        status: pending.status,
-                        insights: pending.insights,
-                        assessmentInsights: pending.assessmentInsights
-                    )
-                    pendingGuestAssessment = nil
-                } else {
-                    showPostAuthOnboarding = true
-                }
+            let hydration = await hydrateAuthenticatedSession(session: session)
+            if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
+                isAuthLoading = false
+                return
             }
-            
-            if let plans = try? await SupabaseRepository.shared.fetchSavedPlans(userId: session.user.id) {
-                self.savedPlans = plans
+
+            isAuthenticated = true
+            hasCompletedOnboarding = true
+            isGuest = false
+            syncProfilePhotoToSupabaseIfNeeded()
+
+            let isNewAccount = abs(Date().timeIntervalSince(session.user.createdAt)) < 120
+
+            if let pending = pendingGuestAssessment {
+                linkGuestAssessmentAndSave(
+                    data: pending.data,
+                    score: pending.score,
+                    status: pending.status,
+                    insights: pending.insights,
+                    assessmentInsights: pending.assessmentInsights
+                )
+                pendingGuestAssessment = nil
+            } else if hydration.hadSavedProfile || !isNewAccount {
+                showPostAuthOnboarding = false
+                showDashboard = true
+            } else {
+                showPostAuthOnboarding = true
+                showDashboard = false
             }
             
         } catch {
@@ -1008,58 +1055,35 @@ final class AppStateManager {
             _ = try await supabase.auth.mfa.verify(params: MFAVerifyParams(factorId: factorId, challengeId: challenge.id, code: code))
             
             let session = try await supabase.auth.session
-            if let profile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id) {
-                var sanitizedProfile = profile
-                sanitizedProfile.createdAt = session.user.createdAt
-                if sanitizedProfile.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
-                    sanitizedProfile.signUp.email = email
-                }
-                sanitizedProfile.goals = sanitizedProfile.goals.deduplicated()
-                sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
-                sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
-                sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
-                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
-                self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
-                self.currentProfile = sanitizedProfile
-                recalculateFinancials()
-                
-                isAuthenticated = true
-                hasCompletedOnboarding = true
-                isGuest = false
-                
-                if let pending = pendingGuestAssessment {
-                    linkGuestAssessmentAndSave(
-                        data: pending.data,
-                        score: pending.score,
-                        status: pending.status,
-                        insights: pending.insights,
-                        assessmentInsights: pending.assessmentInsights
-                    )
-                    pendingGuestAssessment = nil
-                } else {
-                    showPostAuthOnboarding = false
-                    showDashboard = true
-                }
+            let hydration = await hydrateAuthenticatedSession(session: session)
+            if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
+                isAuthLoading = false
+                return false
+            }
+
+            isAuthenticated = true
+            hasCompletedOnboarding = true
+            isGuest = false
+            syncProfilePhotoToSupabaseIfNeeded()
+
+            let isNewAccount = abs(Date().timeIntervalSince(session.user.createdAt)) < 120
+
+            if let pending = pendingGuestAssessment {
+                linkGuestAssessmentAndSave(
+                    data: pending.data,
+                    score: pending.score,
+                    status: pending.status,
+                    insights: pending.insights,
+                    assessmentInsights: pending.assessmentInsights
+                )
+                pendingGuestAssessment = nil
+            } else if hydration.hadSavedProfile || !isNewAccount {
+                showPostAuthOnboarding = false
+                showDashboard = true
             } else {
-                let resolvedName = resolveUserName(from: session.user)
-                setupEmptyProfile(name: resolvedName, email: session.user.email ?? "", createdAt: session.user.createdAt)
-                
-                isAuthenticated = true
-                hasCompletedOnboarding = true
-                isGuest = false
-                
-                if let pending = pendingGuestAssessment {
-                    linkGuestAssessmentAndSave(
-                        data: pending.data,
-                        score: pending.score,
-                        status: pending.status,
-                        insights: pending.insights,
-                        assessmentInsights: pending.assessmentInsights
-                    )
-                    pendingGuestAssessment = nil
-                } else {
-                    showPostAuthOnboarding = true
-                }
+                showPostAuthOnboarding = true
+                showDashboard = false
             }
             requiresMFAChallenge = false
             mfaFactorId = nil
@@ -1108,58 +1132,35 @@ final class AppStateManager {
             _ = try await supabase.auth.update(user: UserAttributes(password: newPassword))
             
             let session = try await supabase.auth.session
-            if let profile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id) {
-                var sanitizedProfile = profile
-                sanitizedProfile.createdAt = session.user.createdAt
-                if sanitizedProfile.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
-                    sanitizedProfile.signUp.email = email
-                }
-                sanitizedProfile.goals = sanitizedProfile.goals.deduplicated()
-                sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
-                sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
-                sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
-                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
-                self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
-                self.currentProfile = sanitizedProfile
-                recalculateFinancials()
-                
-                isAuthenticated = true
-                hasCompletedOnboarding = true
-                isGuest = false
-                
-                if let pending = pendingGuestAssessment {
-                    linkGuestAssessmentAndSave(
-                        data: pending.data,
-                        score: pending.score,
-                        status: pending.status,
-                        insights: pending.insights,
-                        assessmentInsights: pending.assessmentInsights
-                    )
-                    pendingGuestAssessment = nil
-                } else {
-                    showPostAuthOnboarding = false
-                    showDashboard = true
-                }
+            let hydration = await hydrateAuthenticatedSession(session: session)
+            if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
+                isAuthLoading = false
+                return false
+            }
+
+            isAuthenticated = true
+            hasCompletedOnboarding = true
+            isGuest = false
+            syncProfilePhotoToSupabaseIfNeeded()
+
+            let isNewAccount = abs(Date().timeIntervalSince(session.user.createdAt)) < 120
+
+            if let pending = pendingGuestAssessment {
+                linkGuestAssessmentAndSave(
+                    data: pending.data,
+                    score: pending.score,
+                    status: pending.status,
+                    insights: pending.insights,
+                    assessmentInsights: pending.assessmentInsights
+                )
+                pendingGuestAssessment = nil
+            } else if hydration.hadSavedProfile || !isNewAccount {
+                showPostAuthOnboarding = false
+                showDashboard = true
             } else {
-                let resolvedName = resolveUserName(from: session.user)
-                setupEmptyProfile(name: resolvedName, email: session.user.email ?? "", createdAt: session.user.createdAt)
-                
-                isAuthenticated = true
-                hasCompletedOnboarding = true
-                isGuest = false
-                
-                if let pending = pendingGuestAssessment {
-                    linkGuestAssessmentAndSave(
-                        data: pending.data,
-                        score: pending.score,
-                        status: pending.status,
-                        insights: pending.insights,
-                        assessmentInsights: pending.assessmentInsights
-                    )
-                    pendingGuestAssessment = nil
-                } else {
-                    showPostAuthOnboarding = true
-                }
+                showPostAuthOnboarding = true
+                showDashboard = false
             }
             isAuthLoading = false
             return true
@@ -1168,6 +1169,177 @@ final class AppStateManager {
             isAuthLoading = false
             return false
         }
+    }
+
+    /// Ensures `public.users` and `user_profiles` exist for the authenticated user,
+    /// reconciles remote Supabase data with any unsynced local cache, and returns
+    /// whether the account already had a persisted profile on Supabase or locally.
+    @discardableResult
+    private func hydrateAuthenticatedSession(
+        session: Session,
+        preferredDisplayName: String? = nil
+    ) async -> AuthHydrationResult {
+        activeUserID = session.user.id
+        let localCache = loadUserAccountCache(for: session.user.id)
+        await SupabaseRepository.shared.ensureUserRecord(userId: session.user.id, email: session.user.email)
+
+        var remoteProfile: AstraUserProfile?
+        var remoteFetchError: Error?
+        do {
+            remoteProfile = try await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id)
+        } catch {
+            print("⚠️ [AUTH] fetchFullProfile attempt 1 failed: \(error) — retrying")
+            try? await Task.sleep(for: .milliseconds(350))
+            do {
+                remoteProfile = try await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id)
+            } catch {
+                remoteFetchError = error
+                print("⚠️ [AUTH] fetchFullProfile failed: \(error)")
+            }
+        }
+
+        let remotePlans = try? await SupabaseRepository.shared.fetchSavedPlans(userId: session.user.id)
+        let hasRemoteOrCachedPlans = !(remotePlans?.isEmpty ?? true) || !(localCache?.savedPlans.isEmpty ?? true)
+
+        var resolvedProfile: AstraUserProfile?
+        var shouldPushToRemote = false
+        var shouldPushFullSync = false
+        var hadExistingSavedProfile = false
+
+        if var remote = remoteProfile {
+            hadExistingSavedProfile = true
+            hasConfirmedRemoteProfileRow = true
+            remote.createdAt = session.user.createdAt
+            if remote.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
+                remote.signUp.email = email
+            }
+            remote.goals = remote.goals.deduplicated()
+            remote.investments = remote.investments.deduplicated()
+            remote.loans = remote.loans.deduplicated()
+            remote.insurances = remote.insurances.deduplicated()
+            remote.monthlyHealthAssessments = remote.monthlyHealthAssessments.deduplicatedByMonth()
+            applySavedEmergencyFundComposition(to: &remote, userID: session.user.id)
+
+            if let localProfile = localCache?.profile,
+               (localCache?.pendingRemoteSync == true || (!remote.hasFinancialData && localProfile.hasFinancialData)) {
+                if !remote.hasFinancialData && localProfile.hasFinancialData {
+                    resolvedProfile = localProfile
+                    shouldPushToRemote = true
+                    shouldPushFullSync = true
+                } else {
+                    if (remote.basicDetails.name.isEmpty || remote.basicDetails.name == "User"),
+                       !localProfile.basicDetails.name.isEmpty,
+                       localProfile.basicDetails.name != "User" {
+                        remote.basicDetails.name = localProfile.basicDetails.name
+                        remote.signUp.signUpName = localProfile.basicDetails.name
+                        shouldPushToRemote = true
+                    }
+                    resolvedProfile = remote
+                }
+            } else {
+                resolvedProfile = remote
+            }
+
+            if let preferredDisplayName,
+               !preferredDisplayName.isEmpty,
+               (resolvedProfile?.basicDetails.name.isEmpty == true || resolvedProfile?.basicDetails.name == "User") {
+                resolvedProfile?.basicDetails.name = preferredDisplayName
+                resolvedProfile?.signUp.signUpName = preferredDisplayName
+                shouldPushToRemote = true
+            }
+        } else if remoteFetchError == nil {
+            hasConfirmedRemoteProfileRow = false
+            if let localProfile = localCache?.profile {
+                hadExistingSavedProfile = localProfile.hasFinancialData || hasRemoteOrCachedPlans
+                resolvedProfile = localProfile
+                shouldPushToRemote = localProfile.hasFinancialData || (localCache?.pendingRemoteSync == true)
+                shouldPushFullSync = localProfile.hasFinancialData
+            } else {
+                hadExistingSavedProfile = hasRemoteOrCachedPlans
+                let resolvedName = preferredDisplayName ?? resolveUserName(from: session.user)
+                isHydratingAccountState = true
+                setupEmptyProfile(
+                    name: resolvedName,
+                    email: session.user.email ?? "",
+                    createdAt: session.user.createdAt
+                )
+                isHydratingAccountState = false
+                resolvedProfile = currentProfile
+                // Persist only the non-destructive profile header row; never run destructive child-row deletion for an empty fallback.
+                shouldPushToRemote = true
+                shouldPushFullSync = false
+            }
+        } else {
+            // Remote fetch failed — never erase existing data or push a blank profile over remote state.
+            if let existing = currentProfile {
+                resolvedProfile = existing
+                hadExistingSavedProfile = existing.hasFinancialData || hasRemoteOrCachedPlans
+            } else if let localProfile = localCache?.profile {
+                resolvedProfile = localProfile
+                hadExistingSavedProfile = localProfile.hasFinancialData || hasRemoteOrCachedPlans
+            } else {
+                if let remotePlans, !remotePlans.isEmpty {
+                    isHydratingAccountState = true
+                    savedPlans = remotePlans
+                    isHydratingAccountState = false
+                }
+                return AuthHydrationResult(
+                    hadSavedProfile: hasRemoteOrCachedPlans,
+                    remoteFetchFailed: !hasRemoteOrCachedPlans,
+                    errorMessage: remoteFetchError?.localizedDescription
+                )
+            }
+        }
+
+        isHydratingAccountState = true
+        if let resolvedProfile {
+            currentProfile = resolvedProfile
+        }
+        if let remotePlans, !remotePlans.isEmpty {
+            savedPlans = remotePlans
+        } else if let cachedPlans = localCache?.savedPlans, !cachedPlans.isEmpty {
+            savedPlans = cachedPlans
+            if remoteFetchError == nil { shouldPushToRemote = true }
+        }
+        if let cachedActionIDs = localCache?.completedPlanActionIDs, !cachedActionIDs.isEmpty {
+            completedPlanActionIDs.formUnion(cachedActionIDs)
+        }
+        if let cachedSkipped = localCache?.isAssessmentSkipped {
+            isAssessmentSkipped = cachedSkipped
+        }
+        isHydratingAccountState = false
+
+        if resolvedProfile != nil {
+            isHydratingAccountState = true
+            recalculateFinancials()
+            isHydratingAccountState = false
+        }
+
+        if shouldPushToRemote, pendingGuestAssessment == nil, let profileToSync = currentProfile {
+            do {
+                if shouldPushFullSync {
+                    try await SupabaseRepository.shared.syncFullProfile(profileToSync, userId: session.user.id)
+                } else {
+                    try await SupabaseRepository.shared.saveUserProfile(profileToSync, userId: session.user.id)
+                }
+                for plan in savedPlans {
+                    try? await SupabaseRepository.shared.savePlan(plan, userId: session.user.id)
+                }
+                hasConfirmedRemoteProfileRow = true
+                persistLocalAccountCache(pendingRemoteSync: false)
+            } catch {
+                print("⚠️ [AUTH] initial profile sync failed: \(error)")
+                persistLocalAccountCache(pendingRemoteSync: true)
+            }
+        } else {
+            persistLocalAccountCache(pendingRemoteSync: remoteFetchError != nil ? (localCache?.pendingRemoteSync ?? false) : false)
+        }
+
+        return AuthHydrationResult(
+            hadSavedProfile: hadExistingSavedProfile,
+            remoteFetchFailed: remoteFetchError != nil,
+            errorMessage: remoteFetchError?.localizedDescription
+        )
     }
 
     private func resolveUserName(from user: User) -> String {
@@ -1186,12 +1358,18 @@ final class AppStateManager {
     }
 
     func signOut() async {
+        await flushPendingSyncToSupabase()
         do {
             try await supabase.auth.signOut(scope: .local)
+            profileSyncTask?.cancel()
+            activeUserID = nil
+            hasConfirmedRemoteProfileRow = false
+            hasPendingRemoteSync = false
             isAuthenticated = false
             isGuest = false
             isAssessmentSkipped = false
             pendingGuestAssessment = nil
+            UserDefaults.standard.removeObject(forKey: "profileImageData")
             
             showDashboard = false
             showPostAuthOnboarding = false
@@ -1552,6 +1730,8 @@ final class AppStateManager {
                let profile = currentProfile {
                 do {
                     try await SupabaseRepository.shared.syncFullProfile(profile, userId: session.user.id)
+                    hasConfirmedRemoteProfileRow = true
+                    persistLocalAccountCache(pendingRemoteSync: false)
                     print("Supabase sync successful for user: \(session.user.id)")
                 } catch {
                     print("Supabase sync failed: \(error)")
@@ -1739,6 +1919,7 @@ final class AppStateManager {
     }
     
     func updateCashflow(_ cashflow: CashflowEntry) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile {
             profile.cashflowData = cashflow
             
@@ -1792,6 +1973,7 @@ final class AppStateManager {
     }
 
     func updateFinancialPlanningJourney(_ journey: FinancialPlanningJourney) {
+        ensureAuthenticatedProfile()
         guard var profile = currentProfile else { return }
         profile.planningJourney = journey
         currentProfile = profile
@@ -1799,6 +1981,7 @@ final class AppStateManager {
     }
 
     func updateMasterFinancialPlan(_ plan: MasterFinancialPlan) {
+        ensureAuthenticatedProfile()
         guard var profile = currentProfile else { return }
         profile.masterFinancialPlan = plan
         currentProfile = profile
@@ -1829,6 +2012,7 @@ final class AppStateManager {
     }
     
     func addGoal(_ goal: AstraGoal) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile {
             let targetGoal: AstraGoal
             if let index = profile.goals.firstIndex(where: { $0.isEquivalent(to: goal) }) {
@@ -1842,24 +2026,21 @@ final class AppStateManager {
             profile.goals = profile.goals.deduplicated()
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveGoal(targetGoal, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                try await SupabaseRepository.shared.saveGoal(targetGoal, userId: userID)
             }
         }
     }
     
     func updateGoal(_ goal: AstraGoal) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile,
            let index = profile.goals.firstIndex(where: { $0.id == goal.id }) {
             profile.goals[index] = goal
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveGoal(goal, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                try await SupabaseRepository.shared.saveGoal(goal, userId: userID)
             }
         }
     }
@@ -2039,6 +2220,7 @@ final class AppStateManager {
     }
 
     func addInvestment(_ investment: AstraInvestment) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile {
             let targetInv: AstraInvestment
             if let index = profile.investments.firstIndex(where: { $0.isEquivalent(to: investment) }) {
@@ -2052,26 +2234,25 @@ final class AppStateManager {
             profile.investments = profile.investments.deduplicated()
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                await syncMutualFundNAVs()
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveInvestment(targetInv, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                await self.syncMutualFundNAVs()
+                let latestInv = self.currentProfile?.investments.first(where: { $0.id == targetInv.id }) ?? targetInv
+                try await SupabaseRepository.shared.saveInvestment(latestInv, userId: userID)
             }
         }
     }
     
     func updateInvestment(_ investment: AstraInvestment) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile,
            let index = profile.investments.firstIndex(where: { $0.id == investment.id }) {
             profile.investments[index] = investment
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                await syncMutualFundNAVs(force: true)
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveInvestment(investment, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                await self.syncMutualFundNAVs(force: true)
+                let latestInv = self.currentProfile?.investments.first(where: { $0.id == investment.id }) ?? investment
+                try await SupabaseRepository.shared.saveInvestment(latestInv, userId: userID)
             }
         }
     }
@@ -2278,6 +2459,7 @@ final class AppStateManager {
     }
 
     func updateEmergencyFund(manualAmount: Double, linkedInvestmentIDs: [UUID]) {
+        ensureAuthenticatedProfile()
         guard var profile = currentProfile else { return }
 
         let uniqueLinkedIDs = Array(Set(linkedInvestmentIDs))
@@ -2304,6 +2486,7 @@ final class AppStateManager {
         }
     }
     func addLoan(_ loan: AstraLoan) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile {
             // Upsert: merge if an equivalent loan already exists, otherwise append
             let targetLoan: AstraLoan
@@ -2317,24 +2500,21 @@ final class AppStateManager {
             profile.loans = profile.loans.deduplicated()
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveLoan(targetLoan, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                try await SupabaseRepository.shared.saveLoan(targetLoan, userId: userID)
             }
         }
     }
     
     func updateLoan(_ loan: AstraLoan) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile,
            let index = profile.loans.firstIndex(where: { $0.id == loan.id }) {
             profile.loans[index] = loan
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveLoan(loan, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                try await SupabaseRepository.shared.saveLoan(loan, userId: userID)
             }
         }
     }
@@ -2367,6 +2547,7 @@ final class AppStateManager {
     
     
     func addInsurance(_ insurance: AstraInsurance) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile {
             // Upsert: merge if an equivalent policy already exists, otherwise append
             let targetInsurance: AstraInsurance
@@ -2380,24 +2561,21 @@ final class AppStateManager {
             profile.insurances = profile.insurances.deduplicated()
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveInsurance(targetInsurance, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                try await SupabaseRepository.shared.saveInsurance(targetInsurance, userId: userID)
             }
         }
     }
     
     func updateInsurance(_ insurance: AstraInsurance) {
+        ensureAuthenticatedProfile()
         if var profile = currentProfile,
            let index = profile.insurances.firstIndex(where: { $0.id == insurance.id }) {
             profile.insurances[index] = insurance
             currentProfile = profile
             recalculateFinancials()
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveInsurance(insurance, userId: session.user.id)
-                }
+            persistMutationToSupabase { userID, _ in
+                try await SupabaseRepository.shared.saveInsurance(insurance, userId: userID)
             }
         }
     }

@@ -196,7 +196,7 @@ struct InvestmentPlanInputModel: Codable, Hashable {
     }
 }
 
-struct InvestmentPlanModel: Identifiable, Hashable {
+struct InvestmentPlanModel: Identifiable, Hashable, Codable {
     var id: UUID = UUID()
     let name: String
     let dateSaved: String

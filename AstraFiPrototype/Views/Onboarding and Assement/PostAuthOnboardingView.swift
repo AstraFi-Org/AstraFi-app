@@ -88,6 +88,7 @@ struct PostAuthOnboardingView: View {
                     }
 
                     Button {
+                        appState.markDashboardExplored()
                         withAnimation(.easeInOut(duration: 0.3)) {
                             appState.showPostAuthOnboarding = false
                             appState.showDashboard = true

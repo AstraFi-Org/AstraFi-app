@@ -5,7 +5,16 @@ import UIKit
 @Observable @MainActor
 final class SupabaseRepository {
     static let shared = SupabaseRepository()
-    private let fmt = ISO8601DateFormatter()
+    private let fmt: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private let fractionalFmt: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -18,14 +27,127 @@ final class SupabaseRepository {
         return f
     }()
 
-    // Parses either a plain date ("yyyy-MM-dd") or a full ISO8601 timestamp
+    // Parses either a plain date ("yyyy-MM-dd") or a full ISO8601 timestamp (with or without fractional seconds)
     private func parseDate(_ str: String) -> Date? {
-        return dateFmt.date(from: str) ?? fmt.date(from: str)
+        return dateFmt.date(from: str) ?? fractionalFmt.date(from: str) ?? fmt.date(from: str)
     }
 
     // Formats a Date for a Supabase `date` column
     private func formatDate(_ date: Date) -> String {
         return dateFmt.string(from: date)
+    }
+
+    /// Decodes an optional JSON/JSONB column (or stringified JSON) without failing the parent row if its shape drifts.
+    private struct LenientOptional<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                value = nil
+            } else if let direct = try? container.decode(T.self) {
+                value = direct
+            } else if let jsonString = try? container.decode(String.self),
+                      let data = jsonString.data(using: .utf8),
+                      let decoded = try? JSONDecoder().decode(T.self, from: data) {
+                value = decoded
+            } else {
+                value = nil
+            }
+        }
+    }
+
+    private struct LenientInt: Decodable {
+        let value: Int?
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                value = nil
+            } else if let intVal = try? container.decode(Int.self) {
+                value = intVal
+            } else if let doubleVal = try? container.decode(Double.self), doubleVal.isFinite {
+                value = Int(doubleVal)
+            } else if let strVal = try? container.decode(String.self) {
+                let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                value = Int(trimmed) ?? Double(trimmed).flatMap { $0.isFinite ? Int($0) : nil }
+            } else {
+                value = nil
+            }
+        }
+    }
+
+    private struct LenientDouble: Decodable {
+        let value: Double?
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                value = nil
+            } else if let doubleVal = try? container.decode(Double.self) {
+                value = doubleVal.isFinite ? doubleVal : nil
+            } else if let intVal = try? container.decode(Int.self) {
+                value = Double(intVal)
+            } else if let strVal = try? container.decode(String.self) {
+                let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let parsed = Double(trimmed), parsed.isFinite {
+                    value = parsed
+                } else {
+                    value = nil
+                }
+            } else {
+                value = nil
+            }
+        }
+    }
+
+    private struct LenientBool: Decodable {
+        let value: Bool?
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                value = nil
+            } else if let boolVal = try? container.decode(Bool.self) {
+                value = boolVal
+            } else if let intVal = try? container.decode(Int.self) {
+                value = intVal != 0
+            } else if let strVal = try? container.decode(String.self) {
+                switch strVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "true", "1", "yes": value = true
+                case "false", "0", "no": value = false
+                default: value = nil
+                }
+            } else {
+                value = nil
+            }
+        }
+    }
+
+    private func userIdCandidates(for userId: UUID) -> [String] {
+        let lower = userId.uuidString.lowercased()
+        let upper = userId.uuidString.uppercased()
+        return lower == upper ? [lower] : [lower, upper]
+    }
+
+    private func upsertUserScopedRow<Row: Encodable>(_ row: Row, table: String, userId: UUID) async throws {
+        do {
+            try await supabase.from(table).upsert(row, onConflict: "user_id").execute()
+        } catch {
+            let candidates = userIdCandidates(for: userId)
+            do {
+                let check = try await supabase
+                    .from(table)
+                    .select("user_id")
+                    .in("user_id", values: candidates)
+                    .limit(1)
+                    .execute()
+                let rows = (try? JSONSerialization.jsonObject(with: check.data) as? [[String: Any]]) ?? []
+                if rows.isEmpty {
+                    try await supabase.from(table).insert(row).execute()
+                } else {
+                    try await supabase.from(table).update(row).in("user_id", values: candidates).execute()
+                }
+            } catch {
+                throw error
+            }
+        }
     }
 
     // MARK: - Codable Row Types for Upsert
@@ -69,6 +191,46 @@ final class SupabaseRepository {
             case investmentHorizon = "investmentHorizon"
             case isSetuConnected = "isSetuConnected"
             case planningJourney = "planningJourney"
+        }
+    }
+
+    private struct UserProfileCoreRow: Encodable {
+        let user_id: String
+        let signUpName: String
+        let name: String
+        let age: Int
+        let gender: String
+        let maritalStatus: String
+        let adultDependents: Int
+        let childDependents: Int
+        let phoneNumber: String?
+        let incomeType: String
+        let monthlyIncome: Double
+        let monthlyIncomeAfterTax: Double
+        let monthlyExpenses: Double
+        let emergencyFundAmount: Double
+        let activeInvestment: Bool
+        let riskTolerance: String
+        let investmentHorizon: String
+        let isSetuConnected: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case user_id
+            case signUpName = "signUpName"
+            case name, age, gender
+            case maritalStatus = "maritalStatus"
+            case adultDependents = "adultDependents"
+            case childDependents = "childDependents"
+            case phoneNumber = "phoneNumber"
+            case incomeType = "incomeType"
+            case monthlyIncome = "monthlyIncome"
+            case monthlyIncomeAfterTax = "monthlyIncomeAfterTax"
+            case monthlyExpenses = "monthlyExpenses"
+            case emergencyFundAmount = "emergencyFundAmount"
+            case activeInvestment = "activeInvestment"
+            case riskTolerance = "riskTolerance"
+            case investmentHorizon = "investmentHorizon"
+            case isSetuConnected = "isSetuConnected"
         }
     }
 
@@ -142,6 +304,27 @@ final class SupabaseRepository {
             case startDate = "startDate"
             case targetDate = "targetDate"
             case planningData = "planningData"
+        }
+    }
+
+    private struct GoalCoreRow: Encodable {
+        let id: String
+        let user_id: String
+        let goalName: String
+        let targetAmount: Double
+        let currentAmount: Double
+        let manualSavingsContribution: Double
+        let startDate: String
+        let targetDate: String
+
+        enum CodingKeys: String, CodingKey {
+            case id, user_id
+            case goalName = "goalName"
+            case targetAmount = "targetAmount"
+            case currentAmount = "currentAmount"
+            case manualSavingsContribution = "manualSavingsContribution"
+            case startDate = "startDate"
+            case targetDate = "targetDate"
         }
     }
 
@@ -418,10 +601,34 @@ final class SupabaseRepository {
         }
     }
 
+    // MARK: - Users Table Guarantee
+
+    func ensureUserRecord(userId: UUID, email: String?) async {
+        let uid = userId.uuidString.lowercased()
+        let cleanEmail = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await supabase.from("users").upsert([
+                "id": uid,
+                "email": cleanEmail
+            ], onConflict: "id").execute()
+        } catch {
+            print("⚠️ [SUPABASE] users upsert (with email) failed: \(error) — retrying with id only")
+            do {
+                try await supabase.from("users").upsert([
+                    "id": uid
+                ], onConflict: "id").execute()
+            } catch {
+                print("⚠️ [SUPABASE] users upsert (id only) failed: \(error)")
+            }
+        }
+    }
+
     // MARK: - User Profile
 
     func saveUserProfile(_ profile: AstraUserProfile, userId: UUID) async throws {
-        let uid = userId.uuidString
+        await ensureUserRecord(userId: userId, email: profile.signUp.email)
+
+        let uid = userId.uuidString.lowercased()
         var persistedJourney = profile.planningJourney
         if let freshness = profile.financialDataFreshness {
             var journey = persistedJourney ?? FinancialPlanningJourney()
@@ -429,68 +636,107 @@ final class SupabaseRepository {
             persistedJourney = journey
         }
 
-        try await supabase.from("user_profiles").upsert(UserProfileRow(
-            user_id: uid,
-            signUpName: profile.signUp.signUpName,
-            name: profile.basicDetails.name,
-            age: profile.basicDetails.age,
-            gender: profile.basicDetails.gender.rawValue,
-            maritalStatus: profile.basicDetails.maritalStatus.rawValue,
-            adultDependents: profile.basicDetails.adultDependents,
-            childDependents: profile.basicDetails.childDependents,
-            phoneNumber: profile.basicDetails.phoneNumber,
-            incomeType: profile.basicDetails.incomeType.rawValue,
-            monthlyIncome: profile.basicDetails.monthlyIncome,
-            monthlyIncomeAfterTax: profile.basicDetails.monthlyIncomeAfterTax,
-            monthlyExpenses: profile.basicDetails.monthlyExpenses,
-            emergencyFundAmount: profile.basicDetails.emergencyFundAmount,
-            activeInvestment: profile.basicDetails.activeInvestment,
-            riskTolerance: profile.basicDetails.riskTolerance.rawValue,
-            investmentHorizon: profile.basicDetails.investmentHorizon.rawValue,
-            isSetuConnected: profile.isSetuConnected,
-            planningJourney: persistedJourney
-        ), onConflict: "user_id").execute()
+        do {
+            try await upsertUserScopedRow(UserProfileRow(
+                user_id: uid,
+                signUpName: profile.signUp.signUpName,
+                name: profile.basicDetails.name,
+                age: profile.basicDetails.age,
+                gender: profile.basicDetails.gender.rawValue,
+                maritalStatus: profile.basicDetails.maritalStatus.rawValue,
+                adultDependents: profile.basicDetails.adultDependents,
+                childDependents: profile.basicDetails.childDependents,
+                phoneNumber: profile.basicDetails.phoneNumber,
+                incomeType: profile.basicDetails.incomeType.rawValue,
+                monthlyIncome: profile.basicDetails.monthlyIncome.safeFinite,
+                monthlyIncomeAfterTax: profile.basicDetails.monthlyIncomeAfterTax.safeFinite,
+                monthlyExpenses: profile.basicDetails.monthlyExpenses.safeFinite,
+                emergencyFundAmount: profile.basicDetails.emergencyFundAmount.safeFinite,
+                activeInvestment: profile.basicDetails.activeInvestment,
+                riskTolerance: profile.basicDetails.riskTolerance.rawValue,
+                investmentHorizon: profile.basicDetails.investmentHorizon.rawValue,
+                isSetuConnected: profile.isSetuConnected,
+                planningJourney: persistedJourney
+            ), table: "user_profiles", userId: userId)
+        } catch {
+            print("⚠️ [SUPABASE] user_profiles upsert with planningJourney failed: \(error) — retrying core fields")
+            try await upsertUserScopedRow(UserProfileCoreRow(
+                user_id: uid,
+                signUpName: profile.signUp.signUpName,
+                name: profile.basicDetails.name,
+                age: profile.basicDetails.age,
+                gender: profile.basicDetails.gender.rawValue,
+                maritalStatus: profile.basicDetails.maritalStatus.rawValue,
+                adultDependents: profile.basicDetails.adultDependents,
+                childDependents: profile.basicDetails.childDependents,
+                phoneNumber: profile.basicDetails.phoneNumber,
+                incomeType: profile.basicDetails.incomeType.rawValue,
+                monthlyIncome: profile.basicDetails.monthlyIncome.safeFinite,
+                monthlyIncomeAfterTax: profile.basicDetails.monthlyIncomeAfterTax.safeFinite,
+                monthlyExpenses: profile.basicDetails.monthlyExpenses.safeFinite,
+                emergencyFundAmount: profile.basicDetails.emergencyFundAmount.safeFinite,
+                activeInvestment: profile.basicDetails.activeInvestment,
+                riskTolerance: profile.basicDetails.riskTolerance.rawValue,
+                investmentHorizon: profile.basicDetails.investmentHorizon.rawValue,
+                isSetuConnected: profile.isSetuConnected
+            ), table: "user_profiles", userId: userId)
+        }
 
-        try await supabase.from("assets").upsert(AssetsRow(
+        try await upsertUserScopedRow(AssetsRow(
             user_id: uid,
-            savingsAccountAmount: profile.assets.savingsAccountAmount,
-            currentAccountAmount: profile.assets.currentAccountAmount,
-            stocksHoldingAmount: profile.assets.stocksHoldingAmount,
-            mutualFundHoldingAmount: profile.assets.mutualFundHoldingAmount,
-            otherInvestmentAmount: profile.assets.otherInvestmentAmount,
-            propertyAmount: profile.assets.propertyAmount,
-            vehiclesAmount: profile.assets.vehiclesAmount,
-            depositsAmount: profile.assets.depositsAmount,
-            jewelleryAmount: profile.assets.jewelleryAmount,
-            luxuryBelongingsAmount: profile.assets.luxuryBelongingsAmount,
-            otherAssetsAmount: profile.assets.otherAssetsAmount
-        ), onConflict: "user_id").execute()
+            savingsAccountAmount: profile.assets.savingsAccountAmount.safeFinite,
+            currentAccountAmount: profile.assets.currentAccountAmount.safeFinite,
+            stocksHoldingAmount: profile.assets.stocksHoldingAmount.safeFinite,
+            mutualFundHoldingAmount: profile.assets.mutualFundHoldingAmount.safeFinite,
+            otherInvestmentAmount: profile.assets.otherInvestmentAmount.safeFinite,
+            propertyAmount: profile.assets.propertyAmount.safeFinite,
+            vehiclesAmount: profile.assets.vehiclesAmount.safeFinite,
+            depositsAmount: profile.assets.depositsAmount.safeFinite,
+            jewelleryAmount: profile.assets.jewelleryAmount.safeFinite,
+            luxuryBelongingsAmount: profile.assets.luxuryBelongingsAmount.safeFinite,
+            otherAssetsAmount: profile.assets.otherAssetsAmount.safeFinite
+        ), table: "assets", userId: userId)
 
-        try await supabase.from("liabilities").upsert(LiabilitiesRow(
+        try await upsertUserScopedRow(LiabilitiesRow(
             user_id: uid,
-            homeLoanAmount: profile.liabilities.homeLoanAmount,
-            vehicleLoanAmount: profile.liabilities.vehicleLoanAmount,
-            creditCardBills: profile.liabilities.creditCardBills,
-            educationLoanAmount: profile.liabilities.educationLoanAmount,
-            otherLoanAmount: profile.liabilities.otherLoanAmount,
-            otherDebtAmount: profile.liabilities.otherDebtAmount
-        ), onConflict: "user_id").execute()
+            homeLoanAmount: profile.liabilities.homeLoanAmount.safeFinite,
+            vehicleLoanAmount: profile.liabilities.vehicleLoanAmount.safeFinite,
+            creditCardBills: profile.liabilities.creditCardBills.safeFinite,
+            educationLoanAmount: profile.liabilities.educationLoanAmount.safeFinite,
+            otherLoanAmount: profile.liabilities.otherLoanAmount.safeFinite,
+            otherDebtAmount: profile.liabilities.otherDebtAmount.safeFinite
+        ), table: "liabilities", userId: userId)
     }
 
     // MARK: - Goals
 
     func saveGoal(_ goal: AstraGoal, userId: UUID) async throws {
-        try await supabase.from("goals").upsert(GoalRow(
-            id: goal.id.uuidString,
-            user_id: userId.uuidString,
-            goalName: goal.goalName,
-            targetAmount: goal.targetAmount,
-            currentAmount: goal.currentAmount,
-            manualSavingsContribution: goal.manualSavingsContribution,
-            startDate: formatDate(goal.startDate),
-            targetDate: formatDate(goal.targetDate),
-            planningData: goal.planning
-        )).execute()
+        let uid = userId.uuidString.lowercased()
+        do {
+            try await supabase.from("goals").upsert(GoalRow(
+                id: goal.id.uuidString,
+                user_id: uid,
+                goalName: goal.goalName,
+                targetAmount: goal.targetAmount.safeFinite,
+                currentAmount: goal.currentAmount.safeFinite,
+                manualSavingsContribution: goal.manualSavingsContribution.safeFinite,
+                startDate: formatDate(goal.startDate),
+                targetDate: formatDate(goal.targetDate),
+                planningData: goal.planning
+            )).execute()
+        } catch {
+            print("⚠️ [SUPABASE] goal upsert with planningData failed: \(error) — retrying core goal fields")
+            try await supabase.from("goals").upsert(GoalCoreRow(
+                id: goal.id.uuidString,
+                user_id: uid,
+                goalName: goal.goalName,
+                targetAmount: goal.targetAmount.safeFinite,
+                currentAmount: goal.currentAmount.safeFinite,
+                manualSavingsContribution: goal.manualSavingsContribution.safeFinite,
+                startDate: formatDate(goal.startDate),
+                targetDate: formatDate(goal.targetDate)
+            )).execute()
+        }
     }
 
     func fetchGoals(userId: UUID) async throws -> [AstraGoal] {
@@ -502,11 +748,11 @@ final class SupabaseRepository {
             let manualSavingsContribution: Double
             let startDate: String
             let targetDate: String
-            let planningData: GoalPlanningMetadata?
+            let planningData: LenientOptional<GoalPlanningMetadata>?
         }
         let rows: [FetchRow] = try await supabase
             .from("goals").select()
-            .eq("user_id", value: userId.uuidString)
+            .in("user_id", values: userIdCandidates(for: userId))
             .execute().value
 
         return rows.map { row in
@@ -518,7 +764,7 @@ final class SupabaseRepository {
                 manualSavingsContribution: row.manualSavingsContribution,
                 startDate: parseDate(row.startDate) ?? Date(),
                 targetDate: parseDate(row.targetDate) ?? Date(),
-                planning: row.planningData
+                planning: row.planningData?.value
             )
         }
     }
@@ -531,9 +777,10 @@ final class SupabaseRepository {
     // MARK: - Investments
 
     func saveInvestment(_ inv: AstraInvestment, userId: UUID) async throws {
+        let uid = userId.uuidString.lowercased()
         try await supabase.from("investments").upsert(InvestmentRow(
             id: inv.id.uuidString,
-            user_id: userId.uuidString,
+            user_id: uid,
             associatedGoalID: inv.associatedGoalID?.uuidString,
             investmentType: inv.investmentType.rawValue,
             subtype: inv.subtype?.rawValue,
@@ -559,7 +806,7 @@ final class SupabaseRepository {
             try await supabase.from("investment_transactions").upsert(InvestmentTransactionRow(
                 id: tx.id.uuidString,
                 investment_id: inv.id.uuidString,
-                user_id: userId.uuidString,
+                user_id: uid,
                 date: formatDate(tx.date),
                 type: tx.type.rawValue,
                 amount: tx.amount,
@@ -573,22 +820,22 @@ final class SupabaseRepository {
         struct InvRow: Decodable {
             let id: UUID
             let associatedGoalID: UUID?
-            let investmentType: String
+            let investmentType: String?
             let subtype: String?
-            let investmentName: String
-            let investmentAmount: Double
-            let mode: String
-            let startDate: String
+            let investmentName: String?
+            let investmentAmount: LenientDouble?
+            let mode: String?
+            let startDate: String?
             let schemeCode: String?
             let isin: String?
-            let lastNAV: Double?
-            let units: Double?
-            let purchaseNAV: Double?
+            let lastNAV: LenientDouble?
+            let units: LenientDouble?
+            let purchaseNAV: LenientDouble?
             let symbol: String?
-            let quantity: Double?
-            let priceChange: Double?
-            let priceChangePercentage: Double?
-            let createdAt: String
+            let quantity: LenientDouble?
+            let priceChange: LenientDouble?
+            let priceChangePercentage: LenientDouble?
+            let createdAt: String?
             let brokerSource: String?
             let brokerInstrumentID: String?
         }
@@ -602,22 +849,23 @@ final class SupabaseRepository {
             let units: Double
         }
 
+        let uidValues = userIdCandidates(for: userId)
         let invRows: [InvRow] = try await supabase
             .from("investments").select()
-            .eq("user_id", value: userId.uuidString)
+            .in("user_id", values: uidValues)
             .execute().value
 
-        let txRows: [TxRow] = try await supabase
+        let txRows: [TxRow] = (try? await supabase
             .from("investment_transactions").select()
-            .eq("user_id", value: userId.uuidString)
-            .execute().value
+            .in("user_id", values: uidValues)
+            .execute().value) ?? []
 
         return invRows.map { row in
             let txs = txRows.filter { $0.investment_id == row.id }.map { tx in
                 AstraInvestmentTransaction(
                     id: tx.id,
                     date: parseDate(tx.date) ?? Date(),
-                    type: tx.type == "Sell" ? .sell : .buy,
+                    type: tx.type.lowercased() == "sell" ? .sell : .buy,
                     amount: tx.amount,
                     nav: tx.nav,
                     units: tx.units
@@ -625,24 +873,24 @@ final class SupabaseRepository {
             }
             var inv = AstraInvestment(
                 id: row.id,
-                investmentType: AstraInvestmentType(rawValue: row.investmentType) ?? .other,
+                investmentType: AstraInvestmentType(rawValue: row.investmentType ?? "Other") ?? .other,
                 subtype: row.subtype.flatMap { AstraInvestmentSubtype(rawValue: $0) },
-                investmentName: row.investmentName,
-                investmentAmount: row.investmentAmount,
-                startDate: parseDate(row.startDate) ?? Date(),
+                investmentName: row.investmentName ?? "",
+                investmentAmount: row.investmentAmount?.value ?? 0,
+                startDate: row.startDate.flatMap { parseDate($0) } ?? Date(),
                 associatedGoalID: row.associatedGoalID,
-                mode: AstraInvestmentMode(rawValue: row.mode) ?? .lumpsum,
+                mode: AstraInvestmentMode(rawValue: row.mode ?? "Lump Sum") ?? .lumpsum,
                 schemeCode: row.schemeCode,
                 isin: row.isin,
-                units: row.units,
-                purchaseNAV: row.purchaseNAV,
+                units: row.units?.value,
+                purchaseNAV: row.purchaseNAV?.value,
                 symbol: row.symbol,
-                quantity: row.quantity,
-                priceChange: row.priceChange,
-                priceChangePercentage: row.priceChangePercentage,
-                createdAt: fmt.date(from: row.createdAt) ?? Date()
+                quantity: row.quantity?.value,
+                priceChange: row.priceChange?.value,
+                priceChangePercentage: row.priceChangePercentage?.value,
+                createdAt: row.createdAt.flatMap { parseDate($0) } ?? Date()
             )
-            inv.lastNAV = row.lastNAV
+            inv.lastNAV = row.lastNAV?.value
             inv.installments = txs
             inv.brokerSource = row.brokerSource
             inv.brokerInstrumentID = row.brokerInstrumentID
@@ -658,11 +906,12 @@ final class SupabaseRepository {
     // MARK: - Loans
 
     func saveLoan(_ loan: AstraLoan, userId: UUID) async throws {
+        let uid = userId.uuidString.lowercased()
         let rateHistoryJSON = (try? String(data: encoder.encode(loan.interestRateHistory), encoding: .utf8)) ?? "[]"
 
         try await supabase.from("loans").upsert(LoanRow(
             id: loan.id.uuidString,
-            user_id: userId.uuidString,
+            user_id: uid,
             loanName: loan.loanName,
             loanType: loan.loanType.rawValue,
             lender: loan.lender.rawValue,
@@ -692,7 +941,7 @@ firstEMIDate: loan.firstEMIDate.map { formatDate($0) },
             try await supabase.from("loan_payments").upsert(LoanPaymentRow(
                 id: payment.id.uuidString,
                 loan_id: loan.id.uuidString,
-                user_id: userId.uuidString,
+                user_id: uid,
                 emiNumber: payment.emiNumber,
                 date: formatDate(payment.date),
                 amountPaid: payment.amountPaid,
@@ -708,7 +957,7 @@ firstEMIDate: loan.firstEMIDate.map { formatDate($0) },
             try await supabase.from("loan_prepayments").upsert(LoanPrepaymentRow(
                 id: prepayment.id.uuidString,
                 loan_id: loan.id.uuidString,
-                user_id: userId.uuidString,
+                user_id: uid,
                 amount: prepayment.amount,
                 date: formatDate(prepayment.date)
             )).execute()
@@ -718,29 +967,29 @@ firstEMIDate: loan.firstEMIDate.map { formatDate($0) },
     func fetchLoans(userId: UUID) async throws -> [AstraLoan] {
         struct LoanFetchRow: Decodable {
             let id: UUID
-            let loanName: String
-            let loanType: String
-            let lender: String
-            let loanAmount: Double
-            let interestRate: Double
-            let interestType: String
-            let compoundingFrequency: String
-            let emiAmount: Double?
-            let emiFrequency: String
-            let loanStartDate: String
+            let loanName: String?
+            let loanType: String?
+            let lender: String?
+            let loanAmount: LenientDouble?
+            let interestRate: LenientDouble?
+            let interestType: String?
+            let compoundingFrequency: String?
+            let emiAmount: LenientDouble?
+            let emiFrequency: String?
+            let loanStartDate: String?
             let firstEMIDate: String?
-            let loanTenureMonths: Int
-            let installmentsPaid: Int
-            let prepaymentPenaltyPercentage: Double
-            let isFloatingRate: Bool
-            let processingFee: Double
-            let insurancePremium: Double
-            let latePaymentPenalty: Double
-            let otherCharges: Double
-            let moratoriumMonths: Int
-            let interestAccrualDuringMoratorium: Bool
-            let trackTaxBenefits: Bool
-            let interestRateHistory: String?
+            let loanTenureMonths: LenientInt?
+            let installmentsPaid: LenientInt?
+            let prepaymentPenaltyPercentage: LenientDouble?
+            let isFloatingRate: LenientBool?
+            let processingFee: LenientDouble?
+            let insurancePremium: LenientDouble?
+            let latePaymentPenalty: LenientDouble?
+            let otherCharges: LenientDouble?
+            let moratoriumMonths: LenientInt?
+            let interestAccrualDuringMoratorium: LenientBool?
+            let trackTaxBenefits: LenientBool?
+            let interestRateHistory: LenientOptional<[AstraRateChange]>?
         }
         struct PaymentFetchRow: Decodable {
             let id: UUID; let loan_id: UUID
@@ -754,15 +1003,16 @@ firstEMIDate: loan.firstEMIDate.map { formatDate($0) },
             let amount: Double; let date: String
         }
 
+        let uidValues = userIdCandidates(for: userId)
         let loanRows: [LoanFetchRow] = try await supabase
             .from("loans").select()
-            .eq("user_id", value: userId.uuidString).execute().value
-        let payRows: [PaymentFetchRow] = try await supabase
+            .in("user_id", values: uidValues).execute().value
+        let payRows: [PaymentFetchRow] = (try? await supabase
             .from("loan_payments").select()
-            .eq("user_id", value: userId.uuidString).execute().value
-        let prepRows: [PrepayFetchRow] = try await supabase
+            .in("user_id", values: uidValues).execute().value) ?? []
+        let prepRows: [PrepayFetchRow] = (try? await supabase
             .from("loan_prepayments").select()
-            .eq("user_id", value: userId.uuidString).execute().value
+            .in("user_id", values: uidValues).execute().value) ?? []
 
         return loanRows.map { row in
             let payments = payRows.filter { $0.loan_id == row.id }.map { p in
@@ -775,33 +1025,32 @@ firstEMIDate: loan.firstEMIDate.map { formatDate($0) },
             let prepayments = prepRows.filter { $0.loan_id == row.id }.map { p in
 AstraPrepayment(id: p.id, amount: p.amount, date: parseDate(p.date) ?? Date())
             }
-            let rateHistory: [AstraRateChange] = row.interestRateHistory
-                .flatMap { try? decoder.decode([AstraRateChange].self, from: Data($0.utf8)) } ?? []
+            let rateHistory: [AstraRateChange] = row.interestRateHistory?.value ?? []
 
             var loan = AstraLoan(
                 id: row.id,
-                loanType: AstraLoanType(rawValue: row.loanType) ?? .other,
-                lender: AstraLoanLender(rawValue: row.lender) ?? .other,
-                loanAmount: row.loanAmount, interestRate: row.interestRate,
-                interestType: AstraInterestType(rawValue: row.interestType) ?? .compound,
-                compoundingFrequency: AstraCompoundingFrequency(rawValue: row.compoundingFrequency) ?? .monthly,
-loanStartDate: parseDate(row.loanStartDate) ?? Date(),
-                loanTenureMonths: row.loanTenureMonths
+                loanType: AstraLoanType(rawValue: row.loanType ?? "Other") ?? .other,
+                lender: AstraLoanLender(rawValue: row.lender ?? "Other") ?? .other,
+                loanAmount: row.loanAmount?.value ?? 0, interestRate: row.interestRate?.value ?? 0,
+                interestType: AstraInterestType(rawValue: row.interestType ?? "Compound") ?? .compound,
+                compoundingFrequency: AstraCompoundingFrequency(rawValue: row.compoundingFrequency ?? "Monthly") ?? .monthly,
+loanStartDate: row.loanStartDate.flatMap { parseDate($0) } ?? Date(),
+                loanTenureMonths: row.loanTenureMonths?.value ?? 0
             )
-            loan.loanName = row.loanName
-            loan.emiAmount = row.emiAmount
-            loan.emiFrequency = AstraEMIFrequency(rawValue: row.emiFrequency) ?? .monthly
+            loan.loanName = row.loanName ?? ""
+            loan.emiAmount = row.emiAmount?.value
+            loan.emiFrequency = AstraEMIFrequency(rawValue: row.emiFrequency ?? "Monthly") ?? .monthly
 loan.firstEMIDate = row.firstEMIDate.flatMap { parseDate($0) }
-            loan.installmentsPaid = row.installmentsPaid
-            loan.prepaymentPenaltyPercentage = row.prepaymentPenaltyPercentage
-            loan.isFloatingRate = row.isFloatingRate
-            loan.processingFee = row.processingFee
-            loan.insurancePremium = row.insurancePremium
-            loan.latePaymentPenalty = row.latePaymentPenalty
-            loan.otherCharges = row.otherCharges
-            loan.moratoriumMonths = row.moratoriumMonths
-            loan.interestAccrualDuringMoratorium = row.interestAccrualDuringMoratorium
-            loan.trackTaxBenefits = row.trackTaxBenefits
+            loan.installmentsPaid = row.installmentsPaid?.value ?? 0
+            loan.prepaymentPenaltyPercentage = row.prepaymentPenaltyPercentage?.value ?? 0
+            loan.isFloatingRate = row.isFloatingRate?.value ?? false
+            loan.processingFee = row.processingFee?.value ?? 0
+            loan.insurancePremium = row.insurancePremium?.value ?? 0
+            loan.latePaymentPenalty = row.latePaymentPenalty?.value ?? 0
+            loan.otherCharges = row.otherCharges?.value ?? 0
+            loan.moratoriumMonths = row.moratoriumMonths?.value ?? 0
+            loan.interestAccrualDuringMoratorium = row.interestAccrualDuringMoratorium?.value ?? false
+            loan.trackTaxBenefits = row.trackTaxBenefits?.value ?? false
             loan.interestRateHistory = rateHistory
             loan.payments = payments
             loan.prepayments = prepayments
@@ -818,6 +1067,7 @@ loan.firstEMIDate = row.firstEMIDate.flatMap { parseDate($0) }
     // MARK: - Insurance
 
     func saveInsurance(_ ins: AstraInsurance, userId: UUID) async throws {
+        let uid = userId.uuidString.lowercased()
         let lifeJSON   = ins.lifeDetails.flatMap   { try? String(data: encoder.encode($0), encoding: .utf8) }
         let healthJSON = ins.healthDetails.flatMap  { try? String(data: encoder.encode($0), encoding: .utf8) }
         let motorJSON  = ins.motorDetails.flatMap   { try? String(data: encoder.encode($0), encoding: .utf8) }
@@ -825,7 +1075,7 @@ loan.firstEMIDate = row.firstEMIDate.flatMap { parseDate($0) }
 
         try await supabase.from("insurances").upsert(InsuranceRow(
             id: ins.id.uuidString,
-            user_id: userId.uuidString,
+            user_id: uid,
             insuranceType: ins.insuranceType.rawValue,
             provider: ins.provider,
             policyNumber: ins.policyNumber,
@@ -851,7 +1101,7 @@ maturityDate: ins.maturityDate.map { formatDate($0) },
             try await supabase.from("insurance_claims").upsert(InsuranceClaimRow(
                 id: claim.id.uuidString,
                 insurance_id: ins.id.uuidString,
-                user_id: userId.uuidString,
+                user_id: uid,
 date: formatDate(claim.date),
                 amount: claim.amount,
                 status: claim.status.rawValue,
@@ -863,7 +1113,7 @@ date: formatDate(claim.date),
             try await supabase.from("insurance_payments").upsert(InsurancePaymentRow(
                 id: payment.id.uuidString,
                 insurance_id: ins.id.uuidString,
-                user_id: userId.uuidString,
+                user_id: uid,
                 date: formatDate(payment.date),
                 amount: payment.amount,
                 status: payment.status.rawValue
@@ -878,14 +1128,16 @@ date: formatDate(claim.date),
 
     func fetchInsurances(userId: UUID) async throws -> [AstraInsurance] {
         struct InsFetchRow: Decodable {
-            let id: UUID; let insuranceType: String; let provider: String
-            let policyNumber: String; let sumAssured: Double; let annualPremium: Double
-            let basePremium: Double; let taxesGST: Double; let addOnCost: Double
-            let premiumFrequency: String; let startDate: String; let expiryDate: String?
-            let surrenderValue: Double?; let lockInPeriodMonths: Int?
-            let maturityDate: String?; let expectedMaturityAmount: Double?
-            let lifeDetails: String?; let healthDetails: String?
-            let motorDetails: String?; let riders: String?
+            let id: UUID; let insuranceType: String?; let provider: String?
+            let policyNumber: String?; let sumAssured: LenientDouble?; let annualPremium: LenientDouble?
+            let basePremium: LenientDouble?; let taxesGST: LenientDouble?; let addOnCost: LenientDouble?
+            let premiumFrequency: String?; let startDate: String?; let expiryDate: String?
+            let surrenderValue: LenientDouble?; let lockInPeriodMonths: LenientInt?
+            let maturityDate: String?; let expectedMaturityAmount: LenientDouble?
+            let lifeDetails: LenientOptional<AstraLifeInsuranceDetails>?
+            let healthDetails: LenientOptional<AstraHealthInsuranceDetails>?
+            let motorDetails: LenientOptional<AstraMotorInsuranceDetails>?
+            let riders: LenientOptional<[AstraRider]>?
         }
         struct ClaimFetchRow: Decodable {
             let id: UUID; let insurance_id: UUID; let date: String
@@ -896,15 +1148,16 @@ date: formatDate(claim.date),
             let date: String; let amount: Double; let status: String
         }
 
+        let uidValues = userIdCandidates(for: userId)
         let insRows: [InsFetchRow] = try await supabase
             .from("insurances").select()
-            .eq("user_id", value: userId.uuidString).execute().value
-        let claimRows: [ClaimFetchRow] = try await supabase
+            .in("user_id", values: uidValues).execute().value
+        let claimRows: [ClaimFetchRow] = (try? await supabase
             .from("insurance_claims").select()
-            .eq("user_id", value: userId.uuidString).execute().value
-        let payRows: [PayFetchRow] = try await supabase
+            .in("user_id", values: uidValues).execute().value) ?? []
+        let payRows: [PayFetchRow] = (try? await supabase
             .from("insurance_payments").select()
-            .eq("user_id", value: userId.uuidString).execute().value
+            .in("user_id", values: uidValues).execute().value) ?? []
 
         return insRows.map { row in
             let claims = claimRows.filter { $0.insurance_id == row.id }.map { c in
@@ -918,24 +1171,24 @@ AstraInsurancePayment(id: p.id, date: parseDate(p.date) ?? Date(),
             }
             var ins = AstraInsurance(
                 id: row.id,
-                insuranceType: AstraInsuranceType(rawValue: row.insuranceType) ?? .other,
-                provider: row.provider, policyNumber: row.policyNumber,
-                sumAssured: row.sumAssured, annualPremium: row.annualPremium,
-                startDate: parseDate(row.startDate) ?? Date(),
+                insuranceType: AstraInsuranceType(rawValue: row.insuranceType ?? "Other") ?? .other,
+                provider: row.provider ?? "", policyNumber: row.policyNumber ?? "",
+                sumAssured: row.sumAssured?.value ?? 0, annualPremium: row.annualPremium?.value ?? 0,
+                startDate: row.startDate.flatMap { parseDate($0) } ?? Date(),
                 expiryDate: row.expiryDate.flatMap { parseDate($0) }
             )
-            ins.basePremium = row.basePremium
-            ins.taxesGST = row.taxesGST
-            ins.addOnCost = row.addOnCost
-            ins.premiumFrequency = AstraPremiumFrequency(rawValue: row.premiumFrequency) ?? .yearly
-            ins.surrenderValue = row.surrenderValue
-            ins.lockInPeriodMonths = row.lockInPeriodMonths
+            ins.basePremium = row.basePremium?.value ?? 0
+            ins.taxesGST = row.taxesGST?.value ?? 0
+            ins.addOnCost = row.addOnCost?.value ?? 0
+            ins.premiumFrequency = AstraPremiumFrequency(rawValue: row.premiumFrequency ?? "Yearly") ?? .yearly
+            ins.surrenderValue = row.surrenderValue?.value
+            ins.lockInPeriodMonths = row.lockInPeriodMonths?.value
 ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
-            ins.expectedMaturityAmount = row.expectedMaturityAmount
-            ins.lifeDetails   = row.lifeDetails.flatMap   { try? decoder.decode(AstraLifeInsuranceDetails.self,   from: Data($0.utf8)) }
-            ins.healthDetails = row.healthDetails.flatMap { try? decoder.decode(AstraHealthInsuranceDetails.self, from: Data($0.utf8)) }
-            ins.motorDetails  = row.motorDetails.flatMap  { try? decoder.decode(AstraMotorInsuranceDetails.self,  from: Data($0.utf8)) }
-            ins.riders   = row.riders.flatMap { try? decoder.decode([AstraRider].self, from: Data($0.utf8)) } ?? []
+            ins.expectedMaturityAmount = row.expectedMaturityAmount?.value
+            ins.lifeDetails   = row.lifeDetails?.value
+            ins.healthDetails = row.healthDetails?.value
+            ins.motorDetails  = row.motorDetails?.value
+            ins.riders   = row.riders?.value ?? []
             ins.claims   = claims
             ins.payments = payments
             return ins
@@ -959,28 +1212,24 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
             let name: String?
             let dateSaved: String?
             let targetGoal: String?
-            let input: String?
-            let isFollowed: Bool?
+            let input: LenientOptional<InvestmentPlanInputModel>?
+            let isFollowed: LenientBool?
         }
 
         let rows: [PlanFetchRow] = try await supabase
             .from("saved_plans").select()
-            .eq("user_id", value: userId.uuidString)
+            .in("user_id", values: userIdCandidates(for: userId))
             .execute().value
 
         return rows.compactMap { row in
-            guard
-                let inputJSON = row.input,
-                let inputData = inputJSON.data(using: .utf8),
-                let input = try? JSONDecoder().decode(InvestmentPlanInputModel.self, from: inputData)
-            else { return nil }
+            guard let input = row.input?.value else { return nil }
 
             var plan = InvestmentPlanModel(
                 name: row.name ?? "",
                 dateSaved: row.dateSaved ?? "",
                 targetGoal: row.targetGoal ?? "",
                 input: input,
-                isFollowed: row.isFollowed ?? false,
+                isFollowed: row.isFollowed?.value ?? false,
                 selectedScenario: input.followedScenario,
                 linkedInvestmentNames: input.followedLinkedInvestmentNames ?? [],
                 linkedLoanNames: input.followedLinkedLoanNames ?? []
@@ -994,7 +1243,7 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
 
     func saveCashflowSnapshot(_ entry: CashflowEntry, monthKey: String, userId: UUID) async throws {
         try await supabase.from("cashflow_snapshots").upsert(CashflowSnapshotRow(
-            user_id: userId.uuidString, monthKey: monthKey,
+            user_id: userId.uuidString.lowercased(), monthKey: monthKey,
             rent: entry.rent, groceries: entry.groceries, utilities: entry.utilities,
             dining: entry.dining, transport: entry.transport, shopping: entry.shopping,
             entertainment: entry.entertainment, misc: entry.misc,
@@ -1019,7 +1268,7 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         }
         let rows: [SnapFetchRow] = (try? await supabase
             .from("cashflow_snapshots").select()
-            .eq("user_id", value: userId.uuidString).execute().value) ?? []
+            .in("user_id", values: userIdCandidates(for: userId)).execute().value) ?? []
 
         var result: [String: CashflowEntry] = [:]
         for row in rows {
@@ -1041,7 +1290,7 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
 
         try await supabase.from("health_assessments").upsert(HealthAssessmentRow(
             id: assessment.id.uuidString,
-            user_id: userId.uuidString,
+            user_id: userId.uuidString.lowercased(),
             date: fmt.string(from: assessment.date),
             score: assessment.score,
             status: assessment.status,
@@ -1052,19 +1301,23 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
 
     func fetchHealthAssessments(userId: UUID) async throws -> [AstraHealthAssessment] {
         struct AssessFetchRow: Decodable {
-            let id: UUID; let date: String; let score: Int
-            let status: String; let keyInsights: String?; let insights: String?
+            let id: UUID; let date: String?; let score: LenientInt?
+            let status: String?
+            let keyInsights: LenientOptional<[String]>?
+            let insights: LenientOptional<FinancialAssessmentInsights>?
         }
         let rows: [AssessFetchRow] = try await supabase
             .from("health_assessments").select()
-            .eq("user_id", value: userId.uuidString).execute().value
+            .in("user_id", values: userIdCandidates(for: userId)).execute().value
 
         return rows.map { row in
             AstraHealthAssessment(
-                id: row.id, date: fmt.date(from: row.date) ?? Date(),
-                score: row.score, status: row.status,
-                keyInsights: row.keyInsights.flatMap { try? decoder.decode([String].self, from: Data($0.utf8)) } ?? [],
-                insights: row.insights.flatMap { try? decoder.decode(FinancialAssessmentInsights.self, from: Data($0.utf8)) }
+                id: row.id,
+                date: row.date.flatMap { parseDate($0) } ?? Date(),
+                score: row.score?.value ?? 0,
+                status: row.status ?? "Needs Attention",
+                keyInsights: row.keyInsights?.value ?? [],
+                insights: row.insights?.value
             )
         }
     }
@@ -1080,14 +1333,14 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
     // MARK: - Emergency Fund Allocation
 
     func saveEmergencyFundAllocation(_ allocation: AstraEmergencyFundAllocation, userId: UUID) async throws {
-        try await supabase.from("emergency_fund_allocations").upsert(EmergencyFundRow(
-            user_id: userId.uuidString,
+        try await upsertUserScopedRow(EmergencyFundRow(
+            user_id: userId.uuidString.lowercased(),
             treasuryBills: allocation.treasuryBills,
             commercialPapers: allocation.commercialPapers,
             savingsAccount: allocation.savingsAccount,
             sweepInFD: allocation.sweepInFD,
             isAllocatedByUser: allocation.isAllocatedByUser
-        ), onConflict: "user_id").execute()
+        ), table: "emergency_fund_allocations", userId: userId)
     }
 
     // MARK: - Saved Plans
@@ -1096,7 +1349,7 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         let inputJSON = (try? String(data: encoder.encode(plan.input), encoding: .utf8)) ?? "{}"
         try await supabase.from("saved_plans").upsert(SavedPlanRow(
             id: plan.id.uuidString,
-            user_id: userId.uuidString,
+            user_id: userId.uuidString.lowercased(),
             name: plan.name,
             dateSaved: fmt.string(from: Date()),
             targetGoal: plan.targetGoal,
@@ -1113,86 +1366,163 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         let deduplicatedLoans = profile.loans.deduplicated()
         let deduplicatedInsurances = profile.insurances.deduplicated()
 
-        try await saveUserProfile(profile, userId: userId)
-        for goal in deduplicatedGoals { try await saveGoal(goal, userId: userId) }
-        for inv  in deduplicatedInvestments { try await saveInvestment(inv, userId: userId) }
-        for loan in deduplicatedLoans { try await saveLoan(loan, userId: userId) }
-        for ins  in deduplicatedInsurances { try await saveInsurance(ins, userId: userId) }
-        for (key, entry) in profile.monthlyCashflowSnapshots {
-            try await saveCashflowSnapshot(entry, monthKey: key, userId: userId)
-        }
-        for assessment in profile.monthlyHealthAssessments.deduplicatedByMonth() {
-            try await saveHealthAssessment(assessment, userId: userId)
-        }
-        if let allocation = profile.emergencyFundAllocation {
-            try await saveEmergencyFundAllocation(allocation, userId: userId)
+        var firstError: Error?
+
+        do {
+            try await saveUserProfile(profile, userId: userId)
+        } catch {
+            print("❌ [SUPABASE] saveUserProfile failed: \(error)")
+            firstError = firstError ?? error
         }
 
-        // Reconcile and remove stale/duplicate rows from remote DB
-        Task {
-            if let existingGoals = try? await self.fetchGoals(userId: userId) {
-                let activeIDs = Set(deduplicatedGoals.map(\.id))
-                for g in existingGoals where !activeIDs.contains(g.id) {
-                    _ = try? await self.deleteGoal(g.id)
-                }
+        var goalsSavedCleanly = true
+        for goal in deduplicatedGoals {
+            do {
+                try await saveGoal(goal, userId: userId)
+            } catch {
+                goalsSavedCleanly = false
+                print("❌ [SUPABASE] saveGoal(\(goal.id)) failed: \(error)")
+                firstError = firstError ?? error
             }
-            if let existingInvestments = try? await self.fetchInvestments(userId: userId) {
-                let activeIDs = Set(deduplicatedInvestments.map(\.id))
-                for inv in existingInvestments where !activeIDs.contains(inv.id) {
-                    _ = try? await self.deleteInvestment(inv.id)
-                }
+        }
+
+        var investmentsSavedCleanly = true
+        for inv in deduplicatedInvestments {
+            do {
+                try await saveInvestment(inv, userId: userId)
+            } catch {
+                investmentsSavedCleanly = false
+                print("❌ [SUPABASE] saveInvestment(\(inv.id)) failed: \(error)")
+                firstError = firstError ?? error
             }
-            if let existingLoans = try? await self.fetchLoans(userId: userId) {
-                let activeIDs = Set(deduplicatedLoans.map(\.id))
-                for l in existingLoans where !activeIDs.contains(l.id) {
-                    _ = try? await self.deleteLoan(l.id)
-                }
+        }
+
+        var loansSavedCleanly = true
+        for loan in deduplicatedLoans {
+            do {
+                try await saveLoan(loan, userId: userId)
+            } catch {
+                loansSavedCleanly = false
+                print("❌ [SUPABASE] saveLoan(\(loan.id)) failed: \(error)")
+                firstError = firstError ?? error
             }
-            if let existingInsurances = try? await self.fetchInsurances(userId: userId) {
-                let activeIDs = Set(deduplicatedInsurances.map(\.id))
-                for ins in existingInsurances where !activeIDs.contains(ins.id) {
-                    _ = try? await self.deleteInsurance(ins.id)
-                }
+        }
+
+        var insurancesSavedCleanly = true
+        for ins in deduplicatedInsurances {
+            do {
+                try await saveInsurance(ins, userId: userId)
+            } catch {
+                insurancesSavedCleanly = false
+                print("❌ [SUPABASE] saveInsurance(\(ins.id)) failed: \(error)")
+                firstError = firstError ?? error
             }
+        }
+
+        for (key, entry) in profile.monthlyCashflowSnapshots {
+            do {
+                try await saveCashflowSnapshot(entry, monthKey: key, userId: userId)
+            } catch {
+                print("❌ [SUPABASE] saveCashflowSnapshot(\(key)) failed: \(error)")
+                firstError = firstError ?? error
+            }
+        }
+
+        for assessment in profile.monthlyHealthAssessments.deduplicatedByMonth() {
+            do {
+                try await saveHealthAssessment(assessment, userId: userId)
+            } catch {
+                print("❌ [SUPABASE] saveHealthAssessment(\(assessment.id)) failed: \(error)")
+                firstError = firstError ?? error
+            }
+        }
+
+        if let allocation = profile.emergencyFundAllocation {
+            do {
+                try await saveEmergencyFundAllocation(allocation, userId: userId)
+            } catch {
+                print("❌ [SUPABASE] saveEmergencyFundAllocation failed: \(error)")
+                firstError = firstError ?? error
+            }
+        }
+
+        // Reconcile and remove stale/duplicate rows sequentially after all upserts finish
+        if goalsSavedCleanly, let existingGoals = try? await fetchGoals(userId: userId) {
+            let activeIDs = Set(deduplicatedGoals.map(\.id))
+            for g in existingGoals where !activeIDs.contains(g.id) {
+                _ = try? await deleteGoal(g.id)
+            }
+        }
+        if investmentsSavedCleanly, let existingInvestments = try? await fetchInvestments(userId: userId) {
+            let activeIDs = Set(deduplicatedInvestments.map(\.id))
+            for inv in existingInvestments where !activeIDs.contains(inv.id) {
+                _ = try? await deleteInvestment(inv.id)
+            }
+        }
+        if loansSavedCleanly, let existingLoans = try? await fetchLoans(userId: userId) {
+            let activeIDs = Set(deduplicatedLoans.map(\.id))
+            for l in existingLoans where !activeIDs.contains(l.id) {
+                _ = try? await deleteLoan(l.id)
+            }
+        }
+        if insurancesSavedCleanly, let existingInsurances = try? await fetchInsurances(userId: userId) {
+            let activeIDs = Set(deduplicatedInsurances.map(\.id))
+            for ins in existingInsurances where !activeIDs.contains(ins.id) {
+                _ = try? await deleteInsurance(ins.id)
+            }
+        }
+
+        if let firstError {
+            throw firstError
         }
     }
 
     func fetchFullProfile(userId: UUID) async throws -> AstraUserProfile? {
         struct ProfileFetchRow: Decodable {
-            let signUpName: String?; let name: String?; let age: Int?
+            let signUpName: String?; let name: String?; let age: LenientInt?
             let gender: String?; let maritalStatus: String?
-            let adultDependents: Int?; let childDependents: Int?
+            let adultDependents: LenientInt?; let childDependents: LenientInt?
             let phoneNumber: String?
-            let incomeType: String?; let monthlyIncome: Double?
-            let monthlyIncomeAfterTax: Double?; let monthlyExpenses: Double?
-            let emergencyFundAmount: Double?; let activeInvestment: Bool?
+            let incomeType: String?; let monthlyIncome: LenientDouble?
+            let monthlyIncomeAfterTax: LenientDouble?; let monthlyExpenses: LenientDouble?
+            let emergencyFundAmount: LenientDouble?; let activeInvestment: LenientBool?
             let riskTolerance: String?; let investmentHorizon: String?
-            let isSetuConnected: Bool?
-            let planningJourney: FinancialPlanningJourney?
+            let isSetuConnected: LenientBool?
+            let planningJourney: LenientOptional<FinancialPlanningJourney>?
         }
         struct AssetsFetchRow: Decodable {
-            let savingsAccountAmount: Double?; let currentAccountAmount: Double?
-            let stocksHoldingAmount: Double?; let mutualFundHoldingAmount: Double?
-            let otherInvestmentAmount: Double?; let propertyAmount: Double?
-            let vehiclesAmount: Double?; let depositsAmount: Double?
-            let jewelleryAmount: Double?; let luxuryBelongingsAmount: Double?
-            let otherAssetsAmount: Double?
+            let savingsAccountAmount: LenientDouble?; let currentAccountAmount: LenientDouble?
+            let stocksHoldingAmount: LenientDouble?; let mutualFundHoldingAmount: LenientDouble?
+            let otherInvestmentAmount: LenientDouble?; let propertyAmount: LenientDouble?
+            let vehiclesAmount: LenientDouble?; let depositsAmount: LenientDouble?
+            let jewelleryAmount: LenientDouble?; let luxuryBelongingsAmount: LenientDouble?
+            let otherAssetsAmount: LenientDouble?
         }
         struct LiabilitiesFetchRow: Decodable {
-            let homeLoanAmount: Double?; let vehicleLoanAmount: Double?
-            let creditCardBills: Double?; let educationLoanAmount: Double?
-            let otherLoanAmount: Double?; let otherDebtAmount: Double?
+            let homeLoanAmount: LenientDouble?; let vehicleLoanAmount: LenientDouble?
+            let creditCardBills: LenientDouble?; let educationLoanAmount: LenientDouble?
+            let otherLoanAmount: LenientDouble?; let otherDebtAmount: LenientDouble?
         }
 
-        guard let profileRow: ProfileFetchRow = try? await supabase
-            .from("user_profiles").select()
-            .eq("user_id", value: userId.uuidString)
-            .single().execute().value
-        else { return nil }
+        let uidValues = userIdCandidates(for: userId)
+        var profileError: Error?
+        var profileRow: ProfileFetchRow?
+
+        do {
+            let response = try await supabase
+                .from("user_profiles").select()
+                .in("user_id", values: uidValues)
+                .limit(1)
+                .execute()
+            profileRow = try JSONDecoder().decode([ProfileFetchRow].self, from: response.data).first
+        } catch {
+            profileError = error
+            print("⚠️ [SUPABASE] user_profiles fetch/decode failed: \(error)")
+        }
 
         // Fetch related profile entities concurrently over the dedicated HTTP/2 session
-        async let assetsTask: AssetsFetchRow? = try? await supabase.from("assets").select().eq("user_id", value: userId.uuidString).single().execute().value
-        async let liabilitiesTask: LiabilitiesFetchRow? = try? await supabase.from("liabilities").select().eq("user_id", value: userId.uuidString).single().execute().value
+        async let assetsTask: [AssetsFetchRow]? = try? await supabase.from("assets").select().in("user_id", values: uidValues).limit(1).execute().value
+        async let liabilitiesTask: [LiabilitiesFetchRow]? = try? await supabase.from("liabilities").select().in("user_id", values: uidValues).limit(1).execute().value
         async let goalsTask = try? await fetchGoals(userId: userId)
         async let investmentsTask = try? await fetchInvestments(userId: userId)
         async let loansTask = try? await fetchLoans(userId: userId)
@@ -1200,14 +1530,30 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         async let snapshotsTask = try? await fetchCashflowSnapshots(userId: userId)
         async let assessmentsTask = try? await fetchHealthAssessments(userId: userId)
 
-        let assetsRow      = await assetsTask
-        let liabilitiesRow = await liabilitiesTask
+        let assetsRow      = (await assetsTask)?.first
+        let liabilitiesRow = (await liabilitiesTask)?.first
         let rawGoals       = (await goalsTask) ?? []
         let rawInvestments = (await investmentsTask) ?? []
         let rawLoans       = (await loansTask) ?? []
         let rawInsurances  = (await insurancesTask) ?? []
         let snapshots      = (await snapshotsTask) ?? [:]
         let rawAssessments = (await assessmentsTask) ?? []
+
+        let hasAnyChildData = assetsRow != nil
+            || liabilitiesRow != nil
+            || !rawGoals.isEmpty
+            || !rawInvestments.isEmpty
+            || !rawLoans.isEmpty
+            || !rawInsurances.isEmpty
+            || !snapshots.isEmpty
+            || !rawAssessments.isEmpty
+
+        if profileRow == nil && !hasAnyChildData {
+            if let profileError {
+                throw profileError
+            }
+            return nil
+        }
 
         // Apply entity deduplication
         let goals       = rawGoals.deduplicated()
@@ -1233,46 +1579,47 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
             }
         }
 
-        let signUp = AstraSignUp(signUpName: profileRow.signUpName ?? "", email: "", password: "")
+        let signUp = AstraSignUp(signUpName: profileRow?.signUpName ?? "", email: "", password: "")
         let basicDetails = AstraBasicDetails(
-            name: profileRow.name ?? "",
-            age: profileRow.age ?? 0,
-            gender: AstraGender(rawValue: profileRow.gender ?? "male") ?? .male,
-            maritalStatus: AstraMaritalStatus(rawValue: profileRow.maritalStatus ?? "single") ?? .single,
-            adultDependents: profileRow.adultDependents ?? 0,
-            childDependents: profileRow.childDependents ?? 0,
-            incomeType: AstraIncomeType(rawValue: profileRow.incomeType ?? "fixed") ?? .fixed,
-            monthlyIncome: profileRow.monthlyIncome ?? 0,
-            monthlyIncomeAfterTax: profileRow.monthlyIncomeAfterTax ?? 0,
-            monthlyExpenses: profileRow.monthlyExpenses ?? 0,
-            emergencyFundAmount: profileRow.emergencyFundAmount ?? 0,
-            activeInvestment: profileRow.activeInvestment ?? false,
-            riskTolerance: AstraRiskTolerance(rawValue: profileRow.riskTolerance ?? "Medium") ?? .medium,
-            investmentHorizon: AstraInvestmentHorizon(rawValue: profileRow.investmentHorizon ?? "Medium Term (3-7 yrs)") ?? .mediumTerm,
-            phoneNumber: profileRow.phoneNumber
+            name: profileRow?.name ?? "",
+            age: profileRow?.age?.value ?? 0,
+            gender: AstraGender(rawValue: profileRow?.gender ?? "male") ?? .male,
+            maritalStatus: AstraMaritalStatus(rawValue: profileRow?.maritalStatus ?? "single") ?? .single,
+            adultDependents: profileRow?.adultDependents?.value ?? 0,
+            childDependents: profileRow?.childDependents?.value ?? 0,
+            incomeType: AstraIncomeType(rawValue: profileRow?.incomeType ?? "fixed") ?? .fixed,
+            monthlyIncome: profileRow?.monthlyIncome?.value ?? 0,
+            monthlyIncomeAfterTax: profileRow?.monthlyIncomeAfterTax?.value ?? 0,
+            monthlyExpenses: profileRow?.monthlyExpenses?.value ?? 0,
+            emergencyFundAmount: profileRow?.emergencyFundAmount?.value ?? 0,
+            activeInvestment: profileRow?.activeInvestment?.value ?? !investments.isEmpty,
+            riskTolerance: AstraRiskTolerance(rawValue: profileRow?.riskTolerance ?? "Medium") ?? .medium,
+            investmentHorizon: AstraInvestmentHorizon(rawValue: profileRow?.investmentHorizon ?? "Medium Term (3-7 yrs)") ?? .mediumTerm,
+            phoneNumber: profileRow?.phoneNumber
         )
         let assets = AstraAssets(
-            savingsAccountAmount: assetsRow?.savingsAccountAmount ?? 0,
-            currentAccountAmount: assetsRow?.currentAccountAmount ?? 0,
-            stocksHoldingAmount: assetsRow?.stocksHoldingAmount ?? 0,
-            mutualFundHoldingAmount: assetsRow?.mutualFundHoldingAmount ?? 0,
-            otherInvestmentAmount: assetsRow?.otherInvestmentAmount ?? 0,
-            propertyAmount: assetsRow?.propertyAmount ?? 0,
-            vehiclesAmount: assetsRow?.vehiclesAmount ?? 0,
-            depositsAmount: assetsRow?.depositsAmount ?? 0,
-            jewelleryAmount: assetsRow?.jewelleryAmount ?? 0,
-            luxuryBelongingsAmount: assetsRow?.luxuryBelongingsAmount ?? 0,
-            otherAssetsAmount: assetsRow?.otherAssetsAmount ?? 0
+            savingsAccountAmount: assetsRow?.savingsAccountAmount?.value ?? 0,
+            currentAccountAmount: assetsRow?.currentAccountAmount?.value ?? 0,
+            stocksHoldingAmount: assetsRow?.stocksHoldingAmount?.value ?? 0,
+            mutualFundHoldingAmount: assetsRow?.mutualFundHoldingAmount?.value ?? 0,
+            otherInvestmentAmount: assetsRow?.otherInvestmentAmount?.value ?? 0,
+            propertyAmount: assetsRow?.propertyAmount?.value ?? 0,
+            vehiclesAmount: assetsRow?.vehiclesAmount?.value ?? 0,
+            depositsAmount: assetsRow?.depositsAmount?.value ?? 0,
+            jewelleryAmount: assetsRow?.jewelleryAmount?.value ?? 0,
+            luxuryBelongingsAmount: assetsRow?.luxuryBelongingsAmount?.value ?? 0,
+            otherAssetsAmount: assetsRow?.otherAssetsAmount?.value ?? 0
         )
         let liabilities = AstraLiabilities(
-            homeLoanAmount: liabilitiesRow?.homeLoanAmount ?? 0,
-            vehicleLoanAmount: liabilitiesRow?.vehicleLoanAmount ?? 0,
-            creditCardBills: liabilitiesRow?.creditCardBills ?? 0,
-            educationLoanAmount: liabilitiesRow?.educationLoanAmount ?? 0,
-            otherLoanAmount: liabilitiesRow?.otherLoanAmount ?? 0,
-            otherDebtAmount: liabilitiesRow?.otherDebtAmount ?? 0
+            homeLoanAmount: liabilitiesRow?.homeLoanAmount?.value ?? 0,
+            vehicleLoanAmount: liabilitiesRow?.vehicleLoanAmount?.value ?? 0,
+            creditCardBills: liabilitiesRow?.creditCardBills?.value ?? 0,
+            educationLoanAmount: liabilitiesRow?.educationLoanAmount?.value ?? 0,
+            otherLoanAmount: liabilitiesRow?.otherLoanAmount?.value ?? 0,
+            otherDebtAmount: liabilitiesRow?.otherDebtAmount?.value ?? 0
         )
 
+        let decodedJourney = profileRow?.planningJourney?.value
         var profile = AstraUserProfile(
             signUp: signUp, basicDetails: basicDetails,
             assets: assets, liabilities: liabilities,
@@ -1281,10 +1628,10 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
             financialHealthReport: nil,
             cashflowData: snapshots.keys.sorted().last.flatMap { snapshots[$0] },
             monthlyHealthAssessments: assessments,
-            isSetuConnected: profileRow.isSetuConnected ?? false,
-            planningJourney: profileRow.planningJourney
+            isSetuConnected: profileRow?.isSetuConnected?.value ?? false,
+            planningJourney: decodedJourney
         )
-        profile.financialDataFreshness = profileRow.planningJourney?.profileDataFreshness
+        profile.financialDataFreshness = decodedJourney?.profileDataFreshness
         profile.monthlyCashflowSnapshots = snapshots
         return profile
     }
