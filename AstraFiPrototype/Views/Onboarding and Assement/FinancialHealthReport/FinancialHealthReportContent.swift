@@ -6,7 +6,6 @@ struct FinancialHealthReportContent: View {
     var animatedScore: Double
     var onSelectParameter: (AssessmentParameter) -> Void
     var onAction: (FinancialHealthActionDestination) -> Void
-    var onDecisionCenter: () -> Void
 
     var onImproveHealth: (() -> Void)? = nil
 
@@ -74,21 +73,6 @@ struct FinancialHealthReportContent: View {
                     FinancialJourneySection(points: report.journey, gain: report.journeyGain)
                 }
 
-                if !report.nextSteps.isEmpty {
-                    nextStepsSection
-                }
-
-                Button(action: onDecisionCenter) {
-                    Label("Explore My Financial Decisions", systemImage: "arrow.triangle.branch")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .foregroundStyle(.white)
-                        .background(AppTheme.auraIndigo, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-                .padding(.bottom, 20)
             }
         }
     }
@@ -111,31 +95,6 @@ struct FinancialHealthReportContent: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private var nextStepsSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ReportSectionTitle("Next Steps")
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(report.nextSteps) { item in
-                    HStack(alignment: .top, spacing: 10) {
-                        Text(String(format: "%02d", item.rank))
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(AppTheme.auraIndigo)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.semibold))
-                            Text(item.reason)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            .padding(16)
-            .background(AppTheme.cardBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .padding(.horizontal, 20)
-        }
-    }
 }
 
 struct ScoreDriversSection: View {

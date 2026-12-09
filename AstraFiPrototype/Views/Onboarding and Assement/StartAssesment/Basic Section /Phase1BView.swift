@@ -120,9 +120,11 @@ struct Phase1BView: View {
                     Spacer().frame(height: showContinueButton ? 24 : 120)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .animation(.spring(response: 0.45, dampingFraction: 0.8), value: showInvestQuestion)
             .animation(.spring(response: 0.4,  dampingFraction: 0.8), value: doesInvest)
             .animation(.spring(response: 0.3,  dampingFraction: 0.75), value: efProgress)
+            .dismissKeyboardOnOutsideTap()
             .safeAreaInset(edge: .top, spacing: 0) {
                 AssessmentProgressBar(progress: 0.4)
                     .padding(.horizontal, 20)

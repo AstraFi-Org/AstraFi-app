@@ -96,7 +96,7 @@ enum FinancialHealthEngine {
 
     private static func journeyPoints(_ history: [AstraHealthAssessment]) -> [FinancialHealthJourneyPoint] {
         history
-            .filter { (0...100).contains($0.score) }
+            .deduplicatedByMonth()
             .sorted { $0.date < $1.date }
             .map { item in
                 FinancialHealthJourneyPoint(

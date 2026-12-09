@@ -7,7 +7,7 @@ struct MonthlyHealthReportsView: View {
 
     private var reports: [AstraHealthAssessment] {
         (appState.currentProfile?.monthlyHealthAssessments ?? [])
-            .filter { (0...100).contains($0.score) }
+            .deduplicatedByMonth()
             .sorted { $0.date > $1.date }
     }
 

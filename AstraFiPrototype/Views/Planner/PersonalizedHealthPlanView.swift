@@ -41,6 +41,7 @@ struct PersonalizedHealthPlanView: View {
                 diagnosedActionItems
                 reassessmentCTA
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 32)
@@ -249,7 +250,7 @@ struct PersonalizedHealthPlanView: View {
         let isDone = appState.completedPlanActionIDs.contains(item.id)
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 10) {
                 // Checkmark toggle
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
@@ -262,40 +263,39 @@ struct PersonalizedHealthPlanView: View {
                 }
                 .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
                         Text(String(format: "%02d", item.rank))
                             .font(.caption.weight(.bold))
                             .foregroundStyle(AppTheme.auraIndigo)
+                            .padding(.top, 2)
                         Text(item.title)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(isDone ? .secondary : .primary)
                             .strikethrough(isDone, color: .secondary)
-
-                        Spacer()
-
-                        Text("+6 to +10 pts")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color(hex: "#30D158"))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(hex: "#30D158").opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-
-                    HStack(spacing: 12) {
-                        Text("Current: \(item.currentValue)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("Target: \(item.targetValue)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppTheme.auraIndigo)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
                     Text(item.reason)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(alignment: .top, spacing: 8) {
+                        actionMetric(label: "CURRENT", value: item.currentValue, tint: .secondary)
+                        actionMetric(label: "TARGET", value: item.targetValue, tint: AppTheme.auraIndigo)
+                    }
+
+                    HStack {
+                        Spacer(minLength: 0)
+                        Text("+6 to +10 pts")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color(hex: "#30D158"))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color(hex: "#30D158").opacity(0.12), in: Capsule())
+                    }
                 }
             }
 
@@ -362,6 +362,22 @@ struct PersonalizedHealthPlanView: View {
                 .stroke(isDone ? Color(hex: "#30D158").opacity(0.3) : Color.clear, lineWidth: 1.5)
         )
         .shadow(color: AppTheme.adaptiveShadow, radius: 6, x: 0, y: 2)
+    }
+
+    private func actionMetric(label: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.tertiary)
+            Text(value)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Fallback Default Action Items

@@ -1121,7 +1121,7 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         for (key, entry) in profile.monthlyCashflowSnapshots {
             try await saveCashflowSnapshot(entry, monthKey: key, userId: userId)
         }
-        for assessment in profile.monthlyHealthAssessments {
+        for assessment in profile.monthlyHealthAssessments.deduplicatedByMonth() {
             try await saveHealthAssessment(assessment, userId: userId)
         }
         if let allocation = profile.emergencyFundAllocation {
@@ -1207,26 +1207,29 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         let rawLoans       = (await loansTask) ?? []
         let rawInsurances  = (await insurancesTask) ?? []
         let snapshots      = (await snapshotsTask) ?? [:]
-        let assessments    = (await assessmentsTask) ?? []
+        let rawAssessments = (await assessmentsTask) ?? []
 
         // Apply entity deduplication
         let goals       = rawGoals.deduplicated()
         let investments = rawInvestments.deduplicated()
         let loans       = rawLoans.deduplicated()
         let insurances  = rawInsurances.deduplicated()
+        let assessments = rawAssessments.deduplicatedByMonth()
 
         // Clean up redundant database rows if duplicates were found
         let redundantGoalIDs = Set(rawGoals.map(\.id)).subtracting(Set(goals.map(\.id)))
         let redundantInvIDs = Set(rawInvestments.map(\.id)).subtracting(Set(investments.map(\.id)))
         let redundantLoanIDs = Set(rawLoans.map(\.id)).subtracting(Set(loans.map(\.id)))
         let redundantInsIDs = Set(rawInsurances.map(\.id)).subtracting(Set(insurances.map(\.id)))
+        let redundantAssessmentIDs = Set(rawAssessments.map(\.id)).subtracting(Set(assessments.map(\.id)))
 
-        if !redundantGoalIDs.isEmpty || !redundantInvIDs.isEmpty || !redundantLoanIDs.isEmpty || !redundantInsIDs.isEmpty {
+        if !redundantGoalIDs.isEmpty || !redundantInvIDs.isEmpty || !redundantLoanIDs.isEmpty || !redundantInsIDs.isEmpty || !redundantAssessmentIDs.isEmpty {
             Task {
                 for gid in redundantGoalIDs { _ = try? await self.deleteGoal(gid) }
                 for iid in redundantInvIDs { _ = try? await self.deleteInvestment(iid) }
                 for lid in redundantLoanIDs { _ = try? await self.deleteLoan(lid) }
                 for inId in redundantInsIDs { _ = try? await self.deleteInsurance(inId) }
+                for aid in redundantAssessmentIDs { _ = try? await self.deleteHealthAssessment(aid) }
             }
         }
 

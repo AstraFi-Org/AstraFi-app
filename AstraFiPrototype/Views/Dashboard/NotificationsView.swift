@@ -35,48 +35,21 @@ struct NotificationsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if notificationManager.deliveredNotifications.isEmpty {
+                if notificationManager.displayNotifications.isEmpty {
                     emptyStateView
                 } else {
                     // Past & Today delivered alerts
-                    if !groupedDelivered.isEmpty {
-                        ForEach(groupedDelivered, id: \.0) { groupName, items in
-                            VStack(alignment: .leading, spacing: 14) {
-                                Text(groupName)
-                                    .font(.subheadline)
-                                    .fontWeight(.bold)
-                                    .foregroundColor(.secondary)
-                                    .padding(.horizontal, 4)
-
-                                VStack(spacing: 12) {
-                                    ForEach(items) { item in
-                                        NotificationRecordCard(item: item) {
-                                            notificationManager.markAsRead(item.id)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Scheduled / Upcoming alerts
-                    if !notificationManager.upcomingNotifications.isEmpty {
+                    ForEach(groupedDelivered, id: \.0) { groupName, items in
                         VStack(alignment: .leading, spacing: 14) {
-                            HStack {
-                                Text("Upcoming Scheduled Alerts")
-                                    .font(.subheadline)
-                                    .fontWeight(.bold)
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text("Auto-pushed")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.horizontal, 4)
+                            Text(groupName)
+                                .font(.subheadline)
+                                .fontWeight(.bold)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 4)
 
                             VStack(spacing: 12) {
-                                ForEach(notificationManager.upcomingNotifications) { item in
-                                    NotificationRecordCard(item: item, isUpcoming: true) {
+                                ForEach(items) { item in
+                                    NotificationRecordCard(item: item) {
                                         notificationManager.markAsRead(item.id)
                                     }
                                 }
@@ -92,7 +65,7 @@ struct NotificationsView: View {
         .background(AppTheme.appBackground(for: colorScheme))
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                if !notificationManager.deliveredNotifications.isEmpty {
+                if !notificationManager.displayNotifications.isEmpty {
                     Menu {
                         Button {
                             notificationManager.markAllAsRead()
@@ -112,13 +85,8 @@ struct NotificationsView: View {
                 }
             }
         }
-        .onAppear {
-            if let profile = appState.currentProfile {
-                notificationManager.scheduleAllNotifications(
-                    for: profile,
-                    assessmentDue: appState.isMonthlyAssessmentDue()
-                )
-            }
+        .task {
+            await notificationManager.syncDeliveredNotifications()
         }
     }
 
@@ -147,11 +115,8 @@ struct NotificationsView: View {
                 .padding(.horizontal, 24)
 
             Button {
-                if let profile = appState.currentProfile {
-                    notificationManager.scheduleAllNotifications(
-                        for: profile,
-                        assessmentDue: appState.isMonthlyAssessmentDue()
-                    )
+                Task {
+                    await notificationManager.syncDeliveredNotifications()
                 }
             } label: {
                 HStack(spacing: 6) {

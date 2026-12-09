@@ -17,7 +17,6 @@ struct FinancialHealthReportView: View {
     @State private var animatedScore: Double = 0
     @State private var selectedParameterResult: FinancialHealthParameterResult?
     @State private var selectedActionDestination: FinancialHealthActionDestination?
-    @State private var navigateToDecisionCenter = false
 
     private var reportModel: FinancialHealthReportModel {
         FinancialHealthEngine.evaluate(
@@ -43,9 +42,6 @@ struct FinancialHealthReportView: View {
                     onAction: { destination in
                         selectedActionDestination = destination
                     },
-                    onDecisionCenter: {
-                        navigateToDecisionCenter = true
-                    },
                     onImproveHealth: {
                         if let data = data {
                             appState.updateProfile(from: data)
@@ -67,6 +63,7 @@ struct FinancialHealthReportView: View {
                     onSaveComplete: onSaveComplete
                 )
                 .padding(.horizontal, 20)
+                .padding(.top, 16)
                 .padding(.bottom, 48)
             }
         }
@@ -104,9 +101,6 @@ struct FinancialHealthReportView: View {
         }
         .navigationDestination(item: $selectedActionDestination) { destination in
             FinancialHealthActionDestinationView(destination: destination)
-        }
-        .navigationDestination(isPresented: $navigateToDecisionCenter) {
-            FinancialDecisionCenterView()
         }
     }
 

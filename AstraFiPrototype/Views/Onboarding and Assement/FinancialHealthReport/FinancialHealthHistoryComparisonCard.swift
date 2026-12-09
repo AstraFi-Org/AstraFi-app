@@ -16,7 +16,7 @@ struct FinancialHealthHistoryComparisonCard: View {
 
     private var sortedHistory: [AstraHealthAssessment] {
         history
-            .filter { (0...100).contains($0.score) }
+            .deduplicatedByMonth()
             .sorted { $0.date < $1.date }
     }
 
@@ -49,7 +49,7 @@ struct FinancialHealthHistoryComparisonCard: View {
 
                 Spacer()
 
-                Text("\(sortedHistory.count) Months")
+                Text("\(sortedHistory.count) \(sortedHistory.count == 1 ? "Month" : "Months")")
                     .font(.caption.weight(.bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
@@ -75,9 +75,11 @@ struct FinancialHealthHistoryComparisonCard: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(
-                            totalGain >= 0
-                            ? "Your financial health improved by \(totalGain) points."
-                            : "Your financial health score changed by \(totalGain) points."
+                            activeItems.count == 1
+                            ? "Your baseline financial health score is \(latestScore)/100."
+                            : (totalGain >= 0
+                               ? "Your financial health improved by \(totalGain) points."
+                               : "Your financial health score changed by \(totalGain) points.")
                         )
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(.primary)

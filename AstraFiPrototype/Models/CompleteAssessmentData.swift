@@ -64,7 +64,11 @@ extension CompleteAssessmentData {
         entry.type = assessmentInvestmentType(from: investment.investmentType)
         entry.mode = investment.mode == .sip ? .sip : .lumpsum
         entry.fundName = investment.investmentName
-        entry.amount = numberString(max(investment.totalInvestedAmount, investment.investmentAmount, investment.currentValue))
+        if investment.mode == .sip, investment.investmentAmount > 0 {
+            entry.amount = numberString(investment.investmentAmount)
+        } else {
+            entry.amount = numberString(max(investment.totalInvestedAmount, investment.investmentAmount, investment.currentValue))
+        }
         entry.startDate = investment.startDate
         entry.schemeCode = investment.schemeCode
         entry.isin = investment.isin

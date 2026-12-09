@@ -48,6 +48,7 @@ struct AstraFiPrototypeApp: App {
 
                     // Request notification permission and schedule real-time reminders
                     _ = await AstraNotificationManager.shared.requestPermission()
+                    await AstraNotificationManager.shared.syncDeliveredNotifications()
                     if let profile = appState.currentProfile {
                         AstraNotificationManager.shared.scheduleAllNotifications(
                             for: profile,
@@ -58,6 +59,7 @@ struct AstraFiPrototypeApp: App {
                 .onOpenURL { url in
                     Task {
                         await UpstoxViewModel.shared.handleRedirect(url)
+                        await appState.syncConnectedUpstoxInvestmentsIfNeeded()
                     }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
@@ -69,6 +71,9 @@ struct AstraFiPrototypeApp: App {
                             appState.isLockedByBiometric = true
                         }
                     } else if newPhase == .active {
+                        Task {
+                            await AstraNotificationManager.shared.syncDeliveredNotifications()
+                        }
                         if let profile = appState.currentProfile {
                             AstraNotificationManager.shared.scheduleAllNotifications(
                                 for: profile,

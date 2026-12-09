@@ -379,20 +379,50 @@ final class AppStateManager {
     }
 
     func saveAssessmentToHistory(score: Int, status: String, insights: [String], assessmentInsights: FinancialAssessmentInsights? = nil) {
-        if var profile = currentProfile {
+        guard var profile = currentProfile else { return }
+        let now = Date()
+        let cal = Calendar.current
+        let sameMonthIndices = profile.monthlyHealthAssessments.indices.filter {
+            cal.isDate(profile.monthlyHealthAssessments[$0].date, equalTo: now, toGranularity: .month)
+        }
+
+        let savedAssessment: AstraHealthAssessment
+        var duplicateIDsToDelete: [UUID] = []
+
+        if let canonicalIndex = sameMonthIndices.first {
+            var updated = profile.monthlyHealthAssessments[canonicalIndex]
+            updated.date = now
+            updated.score = score
+            updated.status = status
+            updated.keyInsights = insights
+            updated.insights = assessmentInsights
+            profile.monthlyHealthAssessments[canonicalIndex] = updated
+            savedAssessment = updated
+
+            let extraIndices = Set(sameMonthIndices.dropFirst())
+            duplicateIDsToDelete = extraIndices.map { profile.monthlyHealthAssessments[$0].id }
+            profile.monthlyHealthAssessments = profile.monthlyHealthAssessments.enumerated()
+                .filter { !extraIndices.contains($0.offset) }
+                .map(\.element)
+        } else {
             let newAssessment = AstraHealthAssessment(
-                date: Date(),
+                date: now,
                 score: score,
                 status: status,
                 keyInsights: insights,
                 insights: assessmentInsights
             )
             profile.monthlyHealthAssessments.append(newAssessment)
-            currentProfile = profile
-            Task {
-                if let session = try? await supabase.auth.session {
-                    _ = try? await SupabaseRepository.shared.saveHealthAssessment(newAssessment, userId: session.user.id)
+            savedAssessment = newAssessment
+        }
+
+        currentProfile = profile
+        Task {
+            if let session = try? await supabase.auth.session {
+                for dupID in duplicateIDsToDelete {
+                    _ = try? await SupabaseRepository.shared.deleteHealthAssessment(dupID)
                 }
+                _ = try? await SupabaseRepository.shared.saveHealthAssessment(savedAssessment, userId: session.user.id)
             }
         }
     }
@@ -480,6 +510,13 @@ final class AppStateManager {
         }
     }
 
+    private func keepLaunchSplashVisible(from startTime: Date) async {
+        let minimumDuration: TimeInterval = 1.0
+        let remaining = minimumDuration - Date().timeIntervalSince(startTime)
+        guard remaining > 0 else { return }
+        try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+    }
+
     func restoreSession() async {
         print("⏱️ [STARTUP] restoreSession begin")
         let startTime = Date()
@@ -518,8 +555,9 @@ final class AppStateManager {
                 needsMFA = false
             }
 
-            // ── Step 3: Dismiss splash immediately with minimal auth state ────
+            // ── Step 3: Dismiss splash with minimal auth state ────────────────
             // Profile and plans are loaded in the background below.
+            await keepLaunchSplashVisible(from: startTime)
             await MainActor.run {
                 self.isAuthenticated = true
                 self.hasCompletedOnboarding = true
@@ -559,6 +597,7 @@ final class AppStateManager {
                         p.investments  = p.investments.deduplicated()
                         p.loans        = p.loans.deduplicated()
                         p.insurances   = p.insurances.deduplicated()
+                        p.monthlyHealthAssessments = p.monthlyHealthAssessments.deduplicatedByMonth()
                         self.applySavedEmergencyFundComposition(to: &p, userID: session.user.id)
                         self.currentProfile = p
                     }
@@ -578,6 +617,7 @@ final class AppStateManager {
         } catch {
             // Session unavailable (not signed in, token expired beyond refresh, or network timeout)
             print("⏱️ [STARTUP] no valid session (\(error)) — routing to onboarding in \(String(format: "%.2f", Date().timeIntervalSince(startTime)))s")
+            await keepLaunchSplashVisible(from: startTime)
             await MainActor.run {
                 self.hasCompletedOnboarding = false
                 self.isLoading = false
@@ -645,6 +685,7 @@ final class AppStateManager {
                 if sanitizedProfile.signUp.email.isEmpty, let sessionEmail = session.user.email, !sessionEmail.isEmpty {
                     sanitizedProfile.signUp.email = sessionEmail
                 }
+                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
                 self.currentProfile = sanitizedProfile
                 recalculateFinancials()
             }
@@ -778,8 +819,15 @@ final class AppStateManager {
                     "email": session.user.email ?? ""
                 ]).execute()
                 
-                // Load existing profile or create new one
-                if let profile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id) {
+                // A missing profile does not mean this is a new account. Apple can
+                // authenticate an existing user whose profile row has not yet loaded
+                // (or was never created), so use the auth account creation time to
+                // decide whether to show first-run onboarding.
+                let accountAge = Date().timeIntervalSince(session.user.createdAt)
+                let isNewAppleAccount = abs(accountAge) < 120
+                let existingProfile = try? await SupabaseRepository.shared.fetchFullProfile(userId: session.user.id)
+
+                if let profile = existingProfile {
                     print("AppStateManager: Found existing profile for user")
                     var sanitizedProfile = profile
                     sanitizedProfile.createdAt = session.user.createdAt
@@ -790,6 +838,7 @@ final class AppStateManager {
                     sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
                     sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
                     sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
+                    sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
                     self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
                     self.currentProfile = sanitizedProfile
                     recalculateFinancials()
@@ -811,7 +860,7 @@ final class AppStateManager {
                         showDashboard = true
                     }
                 } else {
-                    print("AppStateManager: No existing profile found, setting up empty profile")
+                    print("AppStateManager: No profile found; Apple account is \(isNewAppleAccount ? "new" : "returning")")
                     // Build display name from Apple credential if available
                     let fullName = [appleIDCredential.fullName?.givenName, appleIDCredential.fullName?.familyName]
                         .compactMap { $0 }
@@ -832,8 +881,12 @@ final class AppStateManager {
                             assessmentInsights: pending.assessmentInsights
                         )
                         self.pendingGuestAssessment = nil
-                    } else {
+                    } else if isNewAppleAccount {
                         showPostAuthOnboarding = true
+                        showDashboard = false
+                    } else {
+                        showPostAuthOnboarding = false
+                        showDashboard = true
                     }
                 }
                 
@@ -892,6 +945,7 @@ final class AppStateManager {
                 sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
                 sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
                 sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
+                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
                 self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
                 self.currentProfile = sanitizedProfile
                 recalculateFinancials()
@@ -964,6 +1018,7 @@ final class AppStateManager {
                 sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
                 sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
                 sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
+                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
                 self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
                 self.currentProfile = sanitizedProfile
                 recalculateFinancials()
@@ -1059,6 +1114,12 @@ final class AppStateManager {
                 if sanitizedProfile.signUp.email.isEmpty, let email = session.user.email, !email.isEmpty {
                     sanitizedProfile.signUp.email = email
                 }
+                sanitizedProfile.goals = sanitizedProfile.goals.deduplicated()
+                sanitizedProfile.investments = sanitizedProfile.investments.deduplicated()
+                sanitizedProfile.loans = sanitizedProfile.loans.deduplicated()
+                sanitizedProfile.insurances = sanitizedProfile.insurances.deduplicated()
+                sanitizedProfile.monthlyHealthAssessments = sanitizedProfile.monthlyHealthAssessments.deduplicatedByMonth()
+                self.applySavedEmergencyFundComposition(to: &sanitizedProfile, userID: session.user.id)
                 self.currentProfile = sanitizedProfile
                 recalculateFinancials()
                 
@@ -1463,10 +1524,28 @@ final class AppStateManager {
             self.currentProfile = newProfile
         }
         
+        // Ensure any already-connected Upstox holdings stay attached to the profile
+        // even when assessment runs on a fresh or guest-linked profile.
+        if UpstoxViewModel.shared.isConnected,
+           var profile = self.currentProfile,
+           !profile.investments.contains(where: { $0.brokerSource == "Upstox" }) {
+            let cachedLinked = Self.makeConnectedUpstoxInvestments(
+                from: UpstoxViewModel.shared.holdings,
+                mutualFunds: UpstoxViewModel.shared.mutualFundHoldings
+            )
+            if !cachedLinked.isEmpty {
+                profile.investments = (profile.investments + cachedLinked).deduplicated()
+                self.currentProfile = profile
+            }
+        }
+
         recalculateFinancials() // Ensure all scores are updated with merged data
         
         Task {
             await syncMutualFundNAVs()
+        }
+        Task {
+            await syncConnectedUpstoxInvestmentsIfNeeded()
         }
         Task {
             if let session = try? await supabase.auth.session,
@@ -1609,6 +1688,7 @@ final class AppStateManager {
                 emergencyFundMonths: efMonths
             )
 
+            profile.monthlyHealthAssessments = profile.monthlyHealthAssessments.deduplicatedByMonth()
             let cal = Calendar.current
             if let idx = profile.monthlyHealthAssessments.firstIndex(where: { cal.isDate($0.date, equalTo: Date(), toGranularity: .month) }) {
                 profile.monthlyHealthAssessments[idx].score = healthScore
@@ -1996,34 +2076,38 @@ final class AppStateManager {
         }
     }
 
-    func syncUpstoxHoldings(
-        _ holdings: [UpstoxHolding],
-        mutualFunds: [UpstoxMutualFundHolding] = [],
-        mutualFundOrders: [UpstoxMutualFundOrder] = [],
-        mutualFundSIPs: [UpstoxMutualFundSIP] = []
-    ) {
-        guard var profile = currentProfile else { return }
-
-        let manualInvestments = profile.investments.filter { $0.brokerSource != "Upstox" }
-        let existingUpstoxInvestments = Dictionary(
-            profile.investments
-                .filter { $0.brokerSource == "Upstox" }
-                .compactMap { investment in
-                    investment.brokerInstrumentID.map { ($0, investment) }
-                },
-            uniquingKeysWith: { first, _ in first }
+    func syncConnectedUpstoxInvestmentsIfNeeded() async {
+        guard UpstoxViewModel.shared.isConnected, currentProfile != nil else { return }
+        let snapshot = await UpstoxViewModel.shared.fetchConnectedInvestments()
+        guard !snapshot.equity.isEmpty || !snapshot.mutualFunds.isEmpty || UpstoxViewModel.shared.errorMessage == nil else {
+            return
+        }
+        syncUpstoxHoldings(
+            snapshot.equity,
+            mutualFunds: snapshot.mutualFunds,
+            mutualFundOrders: snapshot.mutualFundOrders,
+            mutualFundSIPs: snapshot.mutualFundSIPs
         )
+    }
+
+    static func makeConnectedUpstoxInvestments(
+        from holdings: [UpstoxHolding],
+        mutualFunds: [UpstoxMutualFundHolding],
+        mutualFundOrders: [UpstoxMutualFundOrder] = [],
+        mutualFundSIPs: [UpstoxMutualFundSIP] = [],
+        existingByInstrumentID: [String: AstraInvestment] = [:]
+    ) -> [AstraInvestment] {
         let connectedStockInvestments = holdings
             .filter { $0.quantity > 0 }
             .map { holding in
-                return AstraInvestment(
-                    id: existingUpstoxInvestments[holding.id]?.id ?? UUID(),
+                AstraInvestment(
+                    id: existingByInstrumentID[holding.id]?.id ?? UUID(),
                     investmentType: .stocks,
                     subtype: .largeCap,
                     investmentName: holding.displayName,
                     investmentAmount: holding.investedAmount.safeFinite,
-                    startDate: existingUpstoxInvestments[holding.id]?.startDate ?? Date(),
-                    associatedGoalID: existingUpstoxInvestments[holding.id]?.associatedGoalID,
+                    startDate: existingByInstrumentID[holding.id]?.startDate ?? Date(),
+                    associatedGoalID: existingByInstrumentID[holding.id]?.associatedGoalID,
                     mode: .lumpsum,
                     isin: holding.isin,
                     symbol: holding.tradingSymbol,
@@ -2035,6 +2119,7 @@ final class AppStateManager {
                     brokerInstrumentID: holding.id
                 )
             }
+
         let connectedMutualFundInvestments = mutualFunds
             .filter { $0.quantity > 0 }
             .map { holding in
@@ -2065,19 +2150,19 @@ final class AppStateManager {
                 }
                 let startDate = matchedSIP?.createdDate
                     ?? installments.first?.date
-                    ?? existingUpstoxInvestments[holding.id]?.startDate
+                    ?? existingByInstrumentID[holding.id]?.startDate
                     ?? Date()
                 let recurringAmount = matchedSIP?.instalmentAmount
                     ?? matchedOrders.last(where: { $0.isSIP && $0.transactionType?.uppercased() == "BUY" })?.amount
 
                 return AstraInvestment(
-                    id: existingUpstoxInvestments[holding.id]?.id ?? UUID(),
+                    id: existingByInstrumentID[holding.id]?.id ?? UUID(),
                     investmentType: .mutualFund,
                     subtype: .equityFund,
                     investmentName: holding.displayName,
                     investmentAmount: (isSIP ? (recurringAmount ?? holding.investedAmount) : holding.investedAmount).safeFinite,
                     startDate: startDate,
-                    associatedGoalID: existingUpstoxInvestments[holding.id]?.associatedGoalID,
+                    associatedGoalID: existingByInstrumentID[holding.id]?.associatedGoalID,
                     mode: isSIP ? .sip : .lumpsum,
                     isin: holding.instrumentKey,
                     lastNAV: holding.lastPrice.safeFinite,
@@ -2092,19 +2177,47 @@ final class AppStateManager {
                 )
             }
 
-        profile.investments = manualInvestments + connectedStockInvestments + connectedMutualFundInvestments
+        return connectedStockInvestments + connectedMutualFundInvestments
+    }
+
+    func syncUpstoxHoldings(
+        _ holdings: [UpstoxHolding],
+        mutualFunds: [UpstoxMutualFundHolding] = [],
+        mutualFundOrders: [UpstoxMutualFundOrder] = [],
+        mutualFundSIPs: [UpstoxMutualFundSIP] = []
+    ) {
+        guard var profile = currentProfile else { return }
+
+        let manualInvestments = profile.investments.filter { $0.brokerSource != "Upstox" }
+        let existingUpstoxInvestments = Dictionary(
+            profile.investments
+                .filter { $0.brokerSource == "Upstox" }
+                .compactMap { investment in
+                    investment.brokerInstrumentID.map { ($0, investment) }
+                },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let connectedInvestments = Self.makeConnectedUpstoxInvestments(
+            from: holdings,
+            mutualFunds: mutualFunds,
+            mutualFundOrders: mutualFundOrders,
+            mutualFundSIPs: mutualFundSIPs,
+            existingByInstrumentID: existingUpstoxInvestments
+        )
+
+        profile.investments = (manualInvestments + connectedInvestments).deduplicated()
         currentProfile = profile
         recalculateFinancials()
         syncProfile()
     }
 
-    private func normalizedUpstoxKey(_ value: String?) -> String {
+    private static func normalizedUpstoxKey(_ value: String?) -> String {
         value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased() ?? ""
     }
 
-    private func mutualFundRecord(
+    private static func mutualFundRecord(
         instrumentKey: String?,
         folio: String?,
         matches holding: UpstoxMutualFundHolding

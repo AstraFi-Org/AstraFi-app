@@ -197,6 +197,8 @@ struct InsuranceDetailsScreen: View {
                         Spacer().frame(height: 16)
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
+                .dismissKeyboardOnOutsideTap()
                 .animation(.spring(response: 0.45, dampingFraction: 0.8), value: data.isInsured)
                 .animation(.spring(response: 0.45, dampingFraction: 0.8), value: data.areDependentsInsured)
                 .animation(.spring(response: 0.3, dampingFraction: 0.75), value: data.insuranceEntries.first?.coverAmount)

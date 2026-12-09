@@ -53,15 +53,17 @@ struct AstraNotificationRecord: Codable, Identifiable {
     let category: AstraNotificationCategory
     let title: String
     let body: String
-    let scheduledDate: Date
+    var scheduledDate: Date
+    var notificationID: String?
     var isRead: Bool
 
-    init(category: AstraNotificationCategory, title: String, body: String, scheduledDate: Date) {
+    init(category: AstraNotificationCategory, title: String, body: String, scheduledDate: Date, notificationID: String? = nil) {
         self.id = UUID()
         self.category = category
         self.title = title
         self.body = body
         self.scheduledDate = scheduledDate
+        self.notificationID = notificationID
         self.isRead = false
     }
 }
@@ -73,9 +75,11 @@ final class AstraNotificationManager: NSObject {
     static let shared = AstraNotificationManager()
 
     private(set) var deliveredNotifications: [AstraNotificationRecord] = []
-    var unreadCount: Int { deliveredNotifications.filter { !$0.isRead }.count }
+    private var handledOccurrenceKeys: Set<String> = []
+    var unreadCount: Int { displayNotifications.count }
 
     private let storageKey = "astra_notification_records"
+    private let handledKeysStorageKey = "astra_handled_notification_keys"
     private let center = UNUserNotificationCenter.current()
 
     override init() {
@@ -233,6 +237,7 @@ final class AstraNotificationManager: NSObject {
     // MARK: - Goal Milestone Notifications
 
     private func scheduleGoalMilestones(goals: [AstraGoal], investments: [AstraInvestment]) {
+        let monthSuffix = Self.monthKey(from: Date())
         for goal in goals where goal.status == .active {
             let linkedAmount = investments
                 .filter { $0.associatedGoalID == goal.id }
@@ -245,12 +250,16 @@ final class AstraNotificationManager: NSObject {
             if let sixMonthsBefore = calendar.date(byAdding: .month, value: -6, to: goal.targetDate),
                Date() > sixMonthsBefore,
                progress < 0.5 {
+                let notificationID = "goal_risk_\(goal.id.uuidString)"
+                let occurrenceKey = "\(notificationID)_\(monthSuffix)"
+                guard !handledOccurrenceKeys.contains(occurrenceKey) else { continue }
+
                 let title = "\(goal.goalName) — On Track?"
                 let pct = Int(progress * 100)
                 let body = "Only \(pct)% saved towards your goal with less than 6 months left. Consider increasing contributions."
 
                 scheduleOneTimeNotification(
-                    id: "goal_risk_\(goal.id.uuidString)",
+                    id: notificationID,
                     category: .goalMilestone,
                     title: title,
                     body: body,
@@ -283,15 +292,6 @@ final class AstraNotificationManager: NSObject {
         center.add(request) { error in
             if let error { print("AstraNotificationManager: schedule error — \(error)") }
         }
-
-        // Also persist the record so it shows in the notifications view when delivered
-        let record = AstraNotificationRecord(
-            category: .monthlyAssessment,
-            title: title,
-            body: body,
-            scheduledDate: calendar.date(from: components) ?? Date()
-        )
-        addPendingRecord(record)
     }
 
     // MARK: - Scheduling Helpers
@@ -318,29 +318,6 @@ final class AstraNotificationManager: NSObject {
         center.add(request) { error in
             if let error { print("AstraNotificationManager: schedule error — \(error)") }
         }
-
-        // Persist a record for the next occurrence
-        let calendar = Calendar.current
-        var nextComponents = calendar.dateComponents([.year, .month], from: Date())
-        nextComponents.day = dayOfMonth
-        nextComponents.hour = hour
-        nextComponents.minute = minute
-        let nextDate = calendar.date(from: nextComponents) ?? Date()
-        // If that date has passed this month, roll to next month
-        let scheduledDate: Date
-        if nextDate <= Date() {
-            scheduledDate = calendar.date(byAdding: .month, value: 1, to: nextDate) ?? nextDate
-        } else {
-            scheduledDate = nextDate
-        }
-
-        let record = AstraNotificationRecord(
-            category: category,
-            title: title,
-            body: body,
-            scheduledDate: scheduledDate
-        )
-        addPendingRecord(record)
     }
 
     private func scheduleOneTimeNotification(
@@ -368,14 +345,6 @@ final class AstraNotificationManager: NSObject {
         center.add(request) { error in
             if let error { print("AstraNotificationManager: schedule error — \(error)") }
         }
-
-        let record = AstraNotificationRecord(
-            category: category,
-            title: title,
-            body: body,
-            scheduledDate: fireDate
-        )
-        addPendingRecord(record)
     }
 
     private func makeContent(category: AstraNotificationCategory, title: String, body: String) -> UNMutableNotificationContent {
@@ -390,21 +359,88 @@ final class AstraNotificationManager: NSObject {
 
     // MARK: - Delivery Recording
 
+    /// Syncs notifications that the system already delivered while the app was closed,
+    /// while ensuring any notifications already read or cleared in-app never reappear.
+    func syncDeliveredNotifications() async {
+        let delivered = await center.deliveredNotifications()
+        var staleSystemIDs: [String] = []
+
+        for notification in delivered {
+            let content = notification.request.content
+            guard let category = AstraNotificationCategory(rawValue: content.categoryIdentifier) else {
+                continue
+            }
+            let identifier = notification.request.identifier
+            let key = occurrenceKey(
+                notificationID: identifier,
+                category: category,
+                title: content.title,
+                date: notification.date
+            )
+            if handledOccurrenceKeys.contains(key) {
+                staleSystemIDs.append(identifier)
+            } else {
+                recordNotificationDelivered(
+                    category: category,
+                    title: content.title,
+                    body: content.body,
+                    date: notification.date,
+                    notificationID: identifier
+                )
+            }
+        }
+
+        if !staleSystemIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: staleSystemIDs)
+        }
+        try? await center.setBadgeCount(unreadCount)
+    }
+
     /// Records a delivered notification into the persistent store.
-    func recordNotificationDelivered(category: AstraNotificationCategory, title: String, body: String, date: Date) {
+    func recordNotificationDelivered(
+        category: AstraNotificationCategory,
+        title: String,
+        body: String,
+        date: Date,
+        notificationID: String? = nil
+    ) {
+        let key = occurrenceKey(
+            notificationID: notificationID,
+            category: category,
+            title: title,
+            date: date
+        )
+        guard !handledOccurrenceKeys.contains(key) else {
+            if let notificationID {
+                center.removeDeliveredNotifications(withIdentifiers: [notificationID])
+            }
+            return
+        }
+
         let record = AstraNotificationRecord(
             category: category,
             title: title,
             body: body,
-            scheduledDate: date
+            scheduledDate: date,
+            notificationID: notificationID
         )
-        if !deliveredNotifications.contains(where: {
-            $0.title == record.title && $0.category == record.category &&
-            Calendar.current.isDate($0.scheduledDate, equalTo: record.scheduledDate, toGranularity: .minute)
-        }) {
-            deliveredNotifications.append(record)
-            saveRecords()
+        let matchingIndex = deliveredNotifications.firstIndex { existing in
+            occurrenceKey(
+                notificationID: existing.notificationID,
+                category: existing.category,
+                title: existing.title,
+                date: existing.scheduledDate
+            ) == key
         }
+
+        if let matchingIndex {
+            deliveredNotifications[matchingIndex].scheduledDate = date
+            deliveredNotifications[matchingIndex].notificationID = notificationID ?? deliveredNotifications[matchingIndex].notificationID
+        } else {
+            deliveredNotifications.append(record)
+        }
+        saveRecords()
+        center.setBadgeCount(unreadCount, withCompletionHandler: nil)
     }
 
     /// Called when a notification response is received (user tapped it).
@@ -417,7 +453,8 @@ final class AstraNotificationManager: NSObject {
                 category: category,
                 title: content.title,
                 body: content.body,
-                date: response.notification.date
+                date: response.notification.date,
+                notificationID: response.notification.request.identifier
             )
         }
     }
@@ -426,60 +463,139 @@ final class AstraNotificationManager: NSObject {
 
     func markAsRead(_ id: UUID) {
         if let idx = deliveredNotifications.firstIndex(where: { $0.id == id }) {
+            let record = deliveredNotifications[idx]
             deliveredNotifications[idx].isRead = true
+            let key = occurrenceKey(
+                notificationID: record.notificationID,
+                category: record.category,
+                title: record.title,
+                date: record.scheduledDate
+            )
+            handledOccurrenceKeys.insert(key)
             saveRecords()
+            removeSystemNotification(for: record)
+            center.setBadgeCount(unreadCount, withCompletionHandler: nil)
         }
     }
 
     func markAllAsRead() {
         for idx in deliveredNotifications.indices {
+            let record = deliveredNotifications[idx]
             deliveredNotifications[idx].isRead = true
+            handledOccurrenceKeys.insert(
+                occurrenceKey(
+                    notificationID: record.notificationID,
+                    category: record.category,
+                    title: record.title,
+                    date: record.scheduledDate
+                )
+            )
         }
         saveRecords()
+        removeAllSystemNotifications()
         center.setBadgeCount(0, withCompletionHandler: nil)
     }
 
     func clearAll() {
+        for record in deliveredNotifications {
+            handledOccurrenceKeys.insert(
+                occurrenceKey(
+                    notificationID: record.notificationID,
+                    category: record.category,
+                    title: record.title,
+                    date: record.scheduledDate
+                )
+            )
+        }
         deliveredNotifications.removeAll()
         saveRecords()
+        removeAllSystemNotifications()
         center.setBadgeCount(0, withCompletionHandler: nil)
     }
 
     // MARK: - Persistence
 
-    private func addPendingRecord(_ record: AstraNotificationRecord) {
-        // Don't add duplicates by title + category
-        if !deliveredNotifications.contains(where: {
-            $0.title == record.title && $0.category == record.category &&
-            Calendar.current.isDate($0.scheduledDate, equalTo: record.scheduledDate, toGranularity: .day)
-        }) {
-            deliveredNotifications.append(record)
-            saveRecords()
+    private func occurrenceKey(
+        notificationID: String?,
+        category: AstraNotificationCategory,
+        title: String,
+        date: Date
+    ) -> String {
+        if let notificationID, notificationID.hasPrefix("goal_risk_") {
+            return "\(notificationID)_\(Self.monthKey(from: date))"
         }
+        let baseID = notificationID ?? "\(category.rawValue)_\(title)"
+        return "\(baseID)_\(Self.dayKey(from: date))"
     }
 
-    private func addDeliveredRecord(_ record: AstraNotificationRecord) {
-        if !deliveredNotifications.contains(where: { $0.id == record.id }) {
-            deliveredNotifications.append(record)
-            saveRecords()
-        }
+    private static func dayKey(from date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
     }
 
-    private func markRecordDelivered(notificationID: String) {
-        // We already have the record — nothing extra to do in this model
+    private static func monthKey(from date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.year, .month], from: date)
+        return String(format: "%04d-%02d", comps.year ?? 0, comps.month ?? 0)
     }
 
     private func loadRecords() {
+        if let keys = UserDefaults.standard.array(forKey: handledKeysStorageKey) as? [String] {
+            handledOccurrenceKeys = Set(keys)
+        }
         guard let data = UserDefaults.standard.data(forKey: storageKey),
               let records = try? JSONDecoder().decode([AstraNotificationRecord].self, from: data) else {
             return
         }
-        deliveredNotifications = records
+        let now = Date()
+        deliveredNotifications = records.filter { record in
+            guard !record.isRead, record.scheduledDate <= now else { return false }
+            let key = occurrenceKey(
+                notificationID: record.notificationID,
+                category: record.category,
+                title: record.title,
+                date: record.scheduledDate
+            )
+            return !handledOccurrenceKeys.contains(key)
+        }
     }
 
     private func saveRecords() {
-        guard let data = try? JSONEncoder().encode(deliveredNotifications) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
+        if let data = try? JSONEncoder().encode(deliveredNotifications) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+        // Keep handled keys bounded so UserDefaults stays compact.
+        if handledOccurrenceKeys.count > 200 {
+            handledOccurrenceKeys = Set(handledOccurrenceKeys.sorted().suffix(200))
+        }
+        UserDefaults.standard.set(Array(handledOccurrenceKeys), forKey: handledKeysStorageKey)
+    }
+
+    private func removeSystemNotification(for record: AstraNotificationRecord) {
+        let notificationCenter = center
+        notificationCenter.getDeliveredNotifications { notifications in
+            let matchingIDs = notifications.compactMap { notification -> String? in
+                let content = notification.request.content
+                let matchesID = record.notificationID.map { notification.request.identifier == $0 } ?? false
+                let matchesLegacyRecord = record.notificationID == nil &&
+                    content.title == record.title &&
+                    content.categoryIdentifier == record.category.rawValue &&
+                    Calendar.current.isDate(notification.date, inSameDayAs: record.scheduledDate)
+                return matchesID || matchesLegacyRecord ? notification.request.identifier : nil
+            }
+            guard !matchingIDs.isEmpty else { return }
+            notificationCenter.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+        }
+    }
+
+    private func removeAllSystemNotifications() {
+        let notificationCenter = center
+        notificationCenter.getDeliveredNotifications { notifications in
+            let identifiers = notifications
+                .filter { AstraNotificationCategory(rawValue: $0.request.content.categoryIdentifier) != nil }
+                .map { $0.request.identifier }
+            guard !identifiers.isEmpty else { return }
+            notificationCenter.removeDeliveredNotifications(withIdentifiers: identifiers)
+        }
     }
 
     private func pruneOldRecords() {
@@ -504,14 +620,14 @@ final class AstraNotificationManager: NSObject {
     /// Returns delivered notifications that are at or before now, sorted newest first.
     var displayNotifications: [AstraNotificationRecord] {
         deliveredNotifications
-            .filter { $0.scheduledDate <= Date() }
+            .filter { !$0.isRead && $0.scheduledDate <= Date() }
             .sorted { $0.scheduledDate > $1.scheduledDate }
     }
 
     /// Returns upcoming scheduled notifications (future), sorted by soonest.
     var upcomingNotifications: [AstraNotificationRecord] {
         deliveredNotifications
-            .filter { $0.scheduledDate > Date() }
+            .filter { !$0.isRead && $0.scheduledDate > Date() }
             .sorted { $0.scheduledDate < $1.scheduledDate }
     }
 }
@@ -533,7 +649,8 @@ final class AstraNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
                     category: category,
                     title: content.title,
                     body: content.body,
-                    date: notification.date
+                    date: notification.date,
+                    notificationID: notification.request.identifier
                 )
             }
         }

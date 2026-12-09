@@ -172,6 +172,8 @@ struct BasicDetailView: View {
                     Spacer().frame(height: 120)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnOutsideTap()
             .animation(.spring(response: 0.45, dampingFraction: 0.8), value: showCard)
             .animation(.spring(response: 0.45, dampingFraction: 0.8), value: showEFQuestion)
             .animation(.spring(response: 0.4, dampingFraction: 0.8), value: hasEmergencyFund)

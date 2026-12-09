@@ -5,6 +5,7 @@ import UIKit
 struct DashboardView: View {
     @Environment(\.colorScheme) var colorScheme
     @Environment(AppStateManager.self) var appState
+    @ObservedObject private var upstoxViewModel = UpstoxViewModel.shared
     @AppStorage("profileImageData") private var profileImageData: Data?
     
     @State private var showNotifications = false
@@ -36,6 +37,10 @@ struct DashboardView: View {
                     
                     if shouldShowActionRequired {
                         nextStepCard
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.12))
+                            .frame(height: 1)
+                            .padding(.horizontal, 4)
                     } else if investments.isEmpty {
                         emptyStateCard(
                             icon: "sparkles",
@@ -157,6 +162,16 @@ struct DashboardView: View {
         .task(id: shouldLoadInvestmentIntelligence) {
             guard shouldLoadInvestmentIntelligence else { return }
             await investmentIntelligence.load()
+        }
+        .task {
+            await appState.syncConnectedUpstoxInvestmentsIfNeeded()
+        }
+        .onChange(of: upstoxViewModel.isConnected) { _, isConnected in
+            if isConnected {
+                Task { await appState.syncConnectedUpstoxInvestmentsIfNeeded() }
+            } else {
+                appState.removeUpstoxHoldings()
+            }
         }
         .onAppear {
             appState.syncProfilePhotoToSupabaseIfNeeded()
@@ -350,16 +365,14 @@ struct DashboardView: View {
                 Button {
                     showHealthPlan = true
                 } label: {
-                    ZStack {
-                        Circle()
-                            .fill(AppTheme.auraGold.opacity(0.15))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(AppTheme.auraGold)
-                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(AppTheme.auraIndigo)
+                        .frame(width: 16, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("View financial action plan")
             }
             
             VStack(alignment: .leading, spacing: 12) {
@@ -446,9 +459,9 @@ struct DashboardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(color)
-                    .padding(.trailing, 2)
+                    .frame(width: 16, alignment: .trailing)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())

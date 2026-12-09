@@ -1393,8 +1393,13 @@ struct StrategyOptionButton: View {
 }
 
 private struct AllocationFundHistory: Identifiable {
-    let asset: InvestmentSummaryAsset
-    let annualizedReturn: Double?
+    var asset: InvestmentSummaryAsset
+    let displayName: String
+    let planLabel: String
+    let isExactMatch: Bool
+    var annualizedReturn: Double?
+    var periodLabel: String?
+    var isLoadingReturn: Bool
     var id: String { asset.id }
 }
 
@@ -1415,6 +1420,11 @@ struct AllocationFundIntelligenceView: View {
         return availableReturns.reduce(0, +) / Double(availableReturns.count)
     }
 
+    private var hasOnlyShorterHistory: Bool {
+        let periods = Set(fundHistory.compactMap(\.periodLabel))
+        return !periods.isEmpty && !periods.contains("\(historicalYears)Y CAGR")
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -1430,16 +1440,18 @@ struct AllocationFundIntelligenceView: View {
                     Text("Average historical return (\(historicalYears)Y)")
                         .font(.subheadline.weight(.semibold))
                     if let averageReturn {
-                        Text("\(averageReturn, specifier: "%.1f")% p.a.")
+                        Text("\(averageReturn >= 0 ? "+" : "")\(averageReturn, specifier: "%.1f")% p.a.")
                             .font(.largeTitle.weight(.bold))
-                            .foregroundStyle(averageReturn >= 0 ? .green : .red)
-                        Text("Simple average of the matched funds’ annualized NAV returns.")
+                            .foregroundStyle(averageReturn >= 0 ? AppTheme.auraGreen : AppTheme.vibrantRed)
+                        Text(hasOnlyShorterHistory
+                             ? "Simple average of available annualized NAV returns (shorter than \(historicalYears)Y for some funds)."
+                             : "Simple average of the matched funds’ annualized NAV returns.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else if isLoading {
                         ProgressView("Loading AMFI NAV history…")
                     } else {
-                        Text("A full \(historicalYears)-year NAV history was not available for the matched funds.")
+                        Text("Annualized NAV history was not available for the matched funds.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -1460,36 +1472,65 @@ struct AllocationFundIntelligenceView: View {
                         NavigationLink {
                             InvestmentIntelligenceDetailView(asset: entry.asset)
                         } label: {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(entry.asset.name)
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(entry.displayName)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    Text(entry.asset.symbol)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    HStack(spacing: 6) {
+                                        Text(entry.planLabel)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(AppTheme.auraIndigo)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(AppTheme.auraIndigo.opacity(0.12), in: Capsule())
+
+                                        if let nav = entry.asset.currentValue, nav > 0 {
+                                            Text("NAV ₹\(nav, specifier: "%.2f")")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
-                                Spacer()
-                                if let rate = entry.annualizedReturn {
-                                    Text("\(rate, specifier: "%.1f")% p.a.")
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(rate >= 0 ? .green : .red)
-                                } else {
-                                    Text("Insufficient history")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                HStack(spacing: 6) {
+                                    if let rate = entry.annualizedReturn {
+                                        VStack(alignment: .trailing, spacing: 2) {
+                                            Text("\(rate >= 0 ? "+" : "")\(rate, specifier: "%.1f")%")
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(rate >= 0 ? AppTheme.auraGreen : AppTheme.vibrantRed)
+                                            if let period = entry.periodLabel {
+                                                Text(period)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    } else if entry.isLoadingReturn {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Text("< 1Y history")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
                                 }
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                             .padding(12)
-                            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
                     if isLoading && !fundHistory.isEmpty {
-                        ProgressView("Loading remaining fund history…")
+                        ProgressView("Calculating annualized growth rates…")
                             .font(.caption)
                     }
                 }
@@ -1515,6 +1556,7 @@ struct AllocationFundIntelligenceView: View {
         fundHistory = []
         let service = AMFIService.shared
         let schemes = await service.schemes()
+
         var exactExamples: [MFScheme] = []
         for example in asset.fundExamples {
             let key = normalizedFundName(example)
@@ -1523,7 +1565,7 @@ struct AllocationFundIntelligenceView: View {
                 let candidate = normalizedFundName(scheme.name)
                 return candidate.contains(key) || key.contains(candidate)
             }
-            for match in exampleMatches where !exactExamples.contains(where: { $0.schemeCode == match.schemeCode }) {
+            for match in Self.prioritizedGrowthSchemes(exampleMatches) where !exactExamples.contains(where: { $0.schemeCode == match.schemeCode }) {
                 exactExamples.append(match)
             }
         }
@@ -1533,27 +1575,213 @@ struct AllocationFundIntelligenceView: View {
             let category = SearchService.fundAsset(from: scheme).sector.lowercased()
             return categoryKeywords.contains { category.contains($0) }
         }
-        var allMatches = exactExamples
-        for scheme in relatedSchemes where !allMatches.contains(where: { $0.schemeCode == scheme.schemeCode }) {
-            allMatches.append(scheme)
+
+        let exactCodeSet = Set(exactExamples.map(\.schemeCode))
+        let combined = exactExamples + Self.prioritizedGrowthSchemes(relatedSchemes)
+
+        // Deduplicate by cleaned fund family name so IDCW/Regular variants never repeat.
+        var seenBaseNames = Set<String>()
+        var selectedSchemes: [MFScheme] = []
+        for scheme in combined {
+            let cleaned = Self.cleanFundDisplay(for: scheme)
+            let baseKey = normalizedFundName(cleaned.title)
+            guard !baseKey.isEmpty, seenBaseNames.insert(baseKey).inserted else { continue }
+            selectedSchemes.append(scheme)
+            if selectedSchemes.count >= 15 { break }
         }
 
-        for scheme in allMatches {
-            var annualizedReturn: Double?
-            if exactExamples.contains(where: { $0.schemeCode == scheme.schemeCode }) {
-                let points = (await service.navHistory(schemeCode: scheme.schemeCode, years: historicalYears))
-                    .sorted { $0.date < $1.date }
-                if let first = points.first, let last = points.last, first.value > 0, last.value > 0 {
-                    let elapsedYears = last.date.timeIntervalSince(first.date) / (365.25 * 24 * 60 * 60)
-                    if elapsedYears >= Double(historicalYears) * 0.9 {
-                        annualizedReturn = (pow(last.value / first.value, 1 / elapsedYears) - 1) * 100
-                    }
+        fundHistory = selectedSchemes.map { scheme in
+            let cleaned = Self.cleanFundDisplay(for: scheme)
+            var fundAsset = SearchService.fundAsset(from: scheme)
+            fundAsset = InvestmentSummaryAsset(
+                id: fundAsset.id,
+                kind: fundAsset.kind,
+                symbol: fundAsset.symbol,
+                name: cleaned.title,
+                sector: fundAsset.sector,
+                currentValue: fundAsset.currentValue,
+                dailyChange: fundAsset.dailyChange,
+                oneYearReturn: MutualFundIntelligenceStore.shared.profile(for: scheme.schemeCode)?.return1Y,
+                riskLevel: fundAsset.riskLevel,
+                sparkline: fundAsset.sparkline,
+                metadata: fundAsset.metadata
+            )
+            return AllocationFundHistory(
+                asset: fundAsset,
+                displayName: cleaned.title,
+                planLabel: cleaned.planLabel,
+                isExactMatch: exactCodeSet.contains(scheme.schemeCode),
+                annualizedReturn: nil,
+                periodLabel: nil,
+                isLoadingReturn: true
+            )
+        }
+
+        let maxConcurrent = 5
+        var nextIndex = 0
+        await withTaskGroup(of: (String, Double?, String?, Double?).self) { group in
+            func enqueue(_ scheme: MFScheme) {
+                group.addTask {
+                    let metrics = await Self.computeGrowthMetrics(
+                        schemeCode: scheme.schemeCode,
+                        requestedYears: historicalYears,
+                        service: service
+                    )
+                    return (scheme.schemeCode, metrics.annualizedReturn, metrics.periodLabel, metrics.oneYearReturn)
                 }
             }
-            let fundAsset = SearchService.fundAsset(from: scheme)
-            fundHistory.append(AllocationFundHistory(asset: fundAsset, annualizedReturn: annualizedReturn))
+
+            while nextIndex < min(maxConcurrent, selectedSchemes.count) {
+                enqueue(selectedSchemes[nextIndex])
+                nextIndex += 1
+            }
+
+            for await (code, rate, periodLabel, oneYearReturn) in group {
+                guard !Task.isCancelled else { return }
+                if let idx = fundHistory.firstIndex(where: { $0.asset.symbol == code }) {
+                    fundHistory[idx].annualizedReturn = rate
+                    fundHistory[idx].periodLabel = periodLabel
+                    fundHistory[idx].isLoadingReturn = false
+                    if let oneYearReturn {
+                        fundHistory[idx].asset.oneYearReturn = oneYearReturn
+                    }
+                }
+                if nextIndex < selectedSchemes.count {
+                    enqueue(selectedSchemes[nextIndex])
+                    nextIndex += 1
+                }
+            }
+        }
+
+        fundHistory.sort { lhs, rhs in
+            if lhs.isExactMatch != rhs.isExactMatch { return lhs.isExactMatch }
+            switch (lhs.annualizedReturn, rhs.annualizedReturn) {
+            case let (l?, r?): return l > r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return lhs.displayName < rhs.displayName
+            }
         }
         isLoading = false
+    }
+
+    private static func computeGrowthMetrics(
+        schemeCode: String,
+        requestedYears: Int,
+        service: AMFIService
+    ) async -> (annualizedReturn: Double?, periodLabel: String?, oneYearReturn: Double?) {
+        let points = (await service.navHistory(schemeCode: schemeCode, years: max(1, requestedYears)))
+            .sorted { $0.date < $1.date }
+
+        var oneYearReturn: Double?
+        if let last = points.last, last.value > 0,
+           let oneYearTarget = Calendar.current.date(byAdding: .year, value: -1, to: last.date),
+           let oneYearAnchor = points.first(where: { $0.date >= oneYearTarget }),
+           oneYearAnchor.value > 0,
+           last.date.timeIntervalSince(oneYearAnchor.date) >= 300 * 86400 {
+            oneYearReturn = ((last.value / oneYearAnchor.value) - 1) * 100
+        }
+
+        if let first = points.first, let last = points.last, first.value > 0, last.value > 0 {
+            let elapsedYears = last.date.timeIntervalSince(first.date) / (365.25 * 24 * 60 * 60)
+            if elapsedYears >= 0.9 {
+                let cagr = (pow(last.value / first.value, 1 / elapsedYears) - 1) * 100
+                let displayYears: Int
+                if elapsedYears >= Double(requestedYears) * 0.9 {
+                    displayYears = requestedYears
+                } else {
+                    displayYears = max(1, Int(elapsedYears.rounded()))
+                }
+                return (cagr, "\(displayYears)Y CAGR", oneYearReturn ?? (displayYears == 1 ? cagr : nil))
+            }
+        }
+
+        if let verified = MutualFundIntelligenceStore.shared.profile(for: schemeCode) {
+            if requestedYears >= 5, let r5 = verified.return5Y {
+                return (r5, "5Y CAGR", verified.return1Y)
+            }
+            if requestedYears >= 3, let r3 = verified.return3Y {
+                return (r3, "3Y CAGR", verified.return1Y)
+            }
+            if let r1 = verified.return1Y {
+                return (r1, "1Y CAGR", r1)
+            }
+        }
+
+        return (nil, nil, oneYearReturn)
+    }
+
+    private static func prioritizedGrowthSchemes(_ schemes: [MFScheme]) -> [MFScheme] {
+        let growthOnly = schemes.filter { scheme in
+            let lower = scheme.name.lowercased()
+            let isDistribution = lower.contains("idcw")
+                || lower.contains("dividend")
+                || lower.contains("payout")
+                || lower.contains("reinvestment")
+                || lower.contains("bonus")
+            return lower.contains("growth") && !isDistribution
+        }
+        let pool = growthOnly.isEmpty ? schemes : growthOnly
+        return pool.sorted { lhs, rhs in
+            let lDirect = lhs.name.localizedCaseInsensitiveContains("direct")
+            let rDirect = rhs.name.localizedCaseInsensitiveContains("direct")
+            if lDirect != rDirect { return lDirect }
+            return lhs.name.count < rhs.name.count
+        }
+    }
+
+    private static func cleanFundDisplay(for scheme: MFScheme) -> (title: String, planLabel: String) {
+        let lower = scheme.name.lowercased()
+        let isDirect = lower.contains("direct")
+        let isIDCW = lower.contains("idcw") || lower.contains("dividend")
+        let planLabel: String
+        if isDirect && isIDCW {
+            planLabel = "Direct IDCW"
+        } else if isDirect {
+            planLabel = "Direct Growth"
+        } else if isIDCW {
+            planLabel = "Regular IDCW"
+        } else {
+            planLabel = "Regular Growth"
+        }
+
+        if let shortName = MutualFundIntelligenceStore.shared.profile(for: scheme.schemeCode)?.shortName,
+           !shortName.isEmpty {
+            return (shortName, planLabel)
+        }
+
+        var cleaned = scheme.name
+        // Strip parenthetical historical notes like "(Formerly Known as ...)"
+        cleaned = cleaned.replacingOccurrences(
+            of: #"\s*\((?:formerly|erstwhile|earlier|advisor)[^)]*\)"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        // Strip trailing plan/option descriptors
+        let suffixes = [
+            #"\s*-\s*direct\s*plan.*$"#,
+            #"\s*-\s*regular\s*plan.*$"#,
+            #"\s*-\s*direct\s*option.*$"#,
+            #"\s*-\s*regular\s*option.*$"#,
+            #"\s*-\s*growth\s*(?:option|plan)?\s*$"#,
+            #"\s*-\s*idcw.*$"#,
+            #"\s+direct\s+plan.*$"#,
+            #"\s+regular\s+plan.*$"#,
+            #"\s+growth\s+option\s*$"#,
+            #"\s+growth\s*$"#
+        ]
+        for pattern in suffixes {
+            cleaned = cleaned.replacingOccurrences(
+                of: pattern,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–")))
+
+        return (cleaned.isEmpty ? scheme.name : cleaned, planLabel)
     }
 
     private func normalizedFundName(_ value: String) -> String {
@@ -1572,10 +1800,12 @@ struct AllocationFundIntelligenceView: View {
         if text.contains("multi cap") || text.contains("multi-cap") { return ["multi cap"] }
         if text.contains("flexi cap") || text.contains("flexi-cap") { return ["flexi cap"] }
         if text.contains("large cap") || text.contains("large-cap") || text.contains("bluechip") { return ["large cap", "index fund"] }
+        if text.contains("focused") || text.contains("value") || text.contains("elss") { return ["multi cap", "flexi cap", "large cap"] }
         if text.contains("liquid") || text.contains("overnight") { return ["liquid", "overnight"] }
         if text.contains("arbitrage") { return ["arbitrage"] }
         if text.contains("corporate bond") { return ["corporate bond"] }
-        if text.contains("debt") || text.contains("bond") { return ["debt", "corporate bond"] }
+        if text.contains("debt") || text.contains("bond") || text.contains("gilt") { return ["debt", "corporate bond"] }
+        if text.contains("gold") { return ["gold fund"] }
         if text.contains("index") || text.contains("nifty") { return ["index fund"] }
         return []
     }

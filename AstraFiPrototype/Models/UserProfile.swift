@@ -1220,3 +1220,24 @@ extension Array where Element == AstraInsurance {
         return result
     }
 }
+
+extension Array where Element == AstraHealthAssessment {
+    /// Retains at most one assessment per calendar month, preferring the most recent entry.
+    func deduplicatedByMonth() -> [AstraHealthAssessment] {
+        let cal = Calendar.current
+        var result: [AstraHealthAssessment] = []
+        for assessment in self where (0...100).contains(assessment.score) {
+            if let index = result.firstIndex(where: { cal.isDate($0.date, equalTo: assessment.date, toGranularity: .month) }) {
+                let existing = result[index]
+                let shouldReplace = assessment.date > existing.date ||
+                    (assessment.date == existing.date && assessment.insights != nil && existing.insights == nil)
+                if shouldReplace {
+                    result[index] = assessment
+                }
+            } else {
+                result.append(assessment)
+            }
+        }
+        return result
+    }
+}

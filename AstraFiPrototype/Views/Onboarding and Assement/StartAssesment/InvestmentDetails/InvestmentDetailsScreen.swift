@@ -28,8 +28,17 @@ struct InvestmentDetailsScreen: View {
         self.onSaveComplete = onSaveComplete
     }
 
+    @ObservedObject private var upstoxViewModel = UpstoxViewModel.shared
     private var connectedUpstoxInvestments: [AstraInvestment] {
-        appState.currentProfile?.investments.filter { $0.brokerSource == "Upstox" } ?? []
+        let profileUpstox = appState.currentProfile?.investments.filter { $0.brokerSource == "Upstox" } ?? []
+        if !profileUpstox.isEmpty {
+            return profileUpstox
+        }
+        guard upstoxViewModel.isConnected else { return [] }
+        return AppStateManager.makeConnectedUpstoxInvestments(
+            from: upstoxViewModel.holdings,
+            mutualFunds: upstoxViewModel.mutualFundHoldings
+        )
     }
     
     var body: some View {
@@ -370,10 +379,29 @@ struct InvestmentDetailsScreen: View {
                 InvestmentBreakdownSheet(entry: entry)
             }
         }
+        .task {
+            await syncUpstoxInvestments()
+        }
+        .onChange(of: upstoxViewModel.isConnected) { _, isConnected in
+            if isConnected {
+                Task { await syncUpstoxInvestments() }
+            } else {
+                appState.removeUpstoxHoldings()
+            }
+        }
         .onDisappear {
             investmentCalculationTasks.values.forEach { $0.cancel() }
             investmentCalculationTasks.removeAll()
             fundSearchTask?.cancel()
+        }
+    }
+
+    private func syncUpstoxInvestments() async {
+        guard upstoxViewModel.isConnected else { return }
+        if appState.currentProfile != nil {
+            await appState.syncConnectedUpstoxInvestmentsIfNeeded()
+        } else {
+            _ = await upstoxViewModel.fetchConnectedInvestments()
         }
     }
     
