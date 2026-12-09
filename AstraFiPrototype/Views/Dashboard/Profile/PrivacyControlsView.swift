@@ -268,6 +268,8 @@ struct PrivacyControlsView: View {
                 }
                 UpstoxViewModel.shared.disconnect()
                 UserDefaults.standard.removeObject(forKey: "profileImageData")
+                UserDefaults.standard.removeObject(forKey: "profileImageOwnerUserID")
+                UserDefaults.standard.removeObject(forKey: "profileImagePendingUploadUserID")
                 showingDeleteFinalSuccess = true
             } catch {
                 alertMessage = error.localizedDescription

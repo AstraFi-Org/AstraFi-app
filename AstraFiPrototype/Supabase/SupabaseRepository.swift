@@ -1642,7 +1642,8 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
 
     // MARK: - Avatar Upload & Sync
 
-    /// Uploads the user avatar to Supabase Storage ('avatars' bucket) and updates user metadata.
+    /// Uploads the user avatar to Supabase Storage ('avatars' bucket) and stores only a lightweight URL in user metadata.
+    @discardableResult
     func uploadAvatar(data: Data, userId: UUID) async throws -> URL? {
         guard let uiImage = UIImage(data: data),
               let jpegData = compactAvatarJPEG(from: uiImage) else {
@@ -1650,44 +1651,70 @@ ins.maturityDate = row.maturityDate.flatMap { parseDate($0) }
         }
 
         let filePath = "\(userId.uuidString.lowercased())/avatar.jpg"
-        var avatarURLString: String? = nil
+        try await supabase.storage
+            .from("avatars")
+            .upload(
+                filePath,
+                data: jpegData,
+                options: FileOptions(contentType: "image/jpeg", upsert: true)
+            )
 
-        // 1. Try uploading to Supabase Storage bucket 'avatars'
-        do {
-            _ = try await supabase.storage
-                .from("avatars")
-                .upload(
-                    filePath,
-                    data: jpegData,
-                    options: FileOptions(contentType: "image/jpeg", upsert: true)
-                )
-            if let publicURL = try? supabase.storage.from("avatars").getPublicURL(path: filePath) {
-                avatarURLString = publicURL.absoluteString
-            }
-            print("SupabaseRepository: avatar uploaded successfully to storage: \(filePath)")
-        } catch {
-            print("SupabaseRepository: storage upload note: \(error)")
+        let avatarURLString = try? supabase.storage
+            .from("avatars")
+            .getPublicURL(path: filePath)
+            .absoluteString
+        print("SupabaseRepository: avatar uploaded successfully to storage: \(filePath)")
+
+        // Never embed base64 image bytes into Auth user_metadata: user_metadata is
+        // copied into every JWT access token and bloats Authorization headers (>16KB),
+        // causing Cloudflare/Kong HTTP 520 errors across devices.
+        var metadata: [String: AnyJSON] = [:]
+        if let avatarURLString {
+            metadata["avatar_url"] = .string(avatarURLString)
         }
-
-        // 2. Always persist avatar in Supabase Auth user metadata
-        do {
-            var metadata: [String: AnyJSON] = [:]
-            if let avatarURLString {
-                metadata["avatar_url"] = .string(avatarURLString)
-            }
-            // Embed base64 if small enough (< 80KB) for resilient local/offline restore
-            if jpegData.count < 80_000 {
-                metadata["avatar_base64"] = .string(jpegData.base64EncodedString())
-            }
-            if !metadata.isEmpty {
+        if let currentMetadata = supabase.auth.currentUser?.userMetadata,
+           let legacyValue = currentMetadata["avatar_base64"],
+           legacyValue != .null {
+            metadata["avatar_base64"] = .null
+        }
+        if !metadata.isEmpty {
+            do {
                 _ = try await supabase.auth.update(user: UserAttributes(data: metadata))
-                print("SupabaseRepository: updated user metadata with avatar info")
+                print("SupabaseRepository: updated user metadata with avatar URL")
+            } catch {
+                print("SupabaseRepository: user metadata update note: \(error)")
             }
-        } catch {
-            print("SupabaseRepository: user metadata update note: \(error)")
         }
 
         return avatarURLString.flatMap { URL(string: $0) }
+    }
+
+    /// Removes legacy oversized `avatar_base64` from Auth user_metadata and refreshes the JWT
+    /// so subsequent REST requests do not exceed HTTP header size limits.
+    func clearLegacyAvatarMetadataIfNeeded(session: Session) async -> (session: Session, legacyAvatarData: Data?) {
+        guard let rawValue = session.user.userMetadata["avatar_base64"],
+              rawValue != .null else {
+            return (session, nil)
+        }
+
+        let decodedData: Data? = {
+            guard let base64 = rawValue.stringValue,
+                  let data = Data(base64Encoded: base64),
+                  UIImage(data: data) != nil else {
+                return nil
+            }
+            return data
+        }()
+
+        do {
+            _ = try await supabase.auth.update(user: UserAttributes(data: ["avatar_base64": .null]))
+            let refreshed = try await supabase.auth.refreshSession()
+            print("SupabaseRepository: cleared legacy avatar_base64 from user metadata")
+            return (refreshed, decodedData)
+        } catch {
+            print("⚠️ [AUTH] Failed to strip legacy avatar_base64 from user_metadata: \(error)")
+            return (session, decodedData)
+        }
     }
 
     private func compactAvatarJPEG(from image: UIImage) -> Data? {

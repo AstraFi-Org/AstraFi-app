@@ -733,14 +733,7 @@ final class AppStateManager {
             // ── Step 4: Reconcile profile + plans with Supabase in background ─
             Task {
                 _ = await self.hydrateAuthenticatedSession(session: session)
-
-                // Sync profile photo with Supabase
-                if let localData = UserDefaults.standard.data(forKey: "profileImageData") {
-                    _ = try? await SupabaseRepository.shared.uploadAvatar(data: localData, userId: session.user.id)
-                } else if let remoteData = await SupabaseRepository.shared.fetchAvatar(userId: session.user.id) {
-                    UserDefaults.standard.set(remoteData, forKey: "profileImageData")
-                }
-
+                await self.syncProfilePhotoIfNeeded(for: session.user.id)
                 print("⏱️ [STARTUP] background profile load done in \(String(format: "%.2f", Date().timeIntervalSince(startTime)))s")
             }
 
@@ -759,11 +752,54 @@ final class AppStateManager {
         isLockedByBiometric = false
     }
 
+    private static let profileImageDataKey = "profileImageData"
+    private static let profileImageOwnerKey = "profileImageOwnerUserID"
+    private static let profileImagePendingUploadKey = "profileImagePendingUploadUserID"
+
+    private func hasLegacyAvatarMetadata(_ session: Session) -> Bool {
+        guard let value = session.user.userMetadata["avatar_base64"] else { return false }
+        return value != .null
+    }
+
+    private func friendlyAuthErrorMessage(for error: Error, hasOversizedMetadata: Bool = false) -> String {
+        let raw = "\(error.localizedDescription) \(String(describing: error))"
+        if raw.contains("520") || raw.localizedCaseInsensitiveContains("cloudflare") {
+            if hasOversizedMetadata {
+                return "Unable to sign in because this account's saved session metadata is too large (Error 520). Clean up legacy avatar metadata in Supabase or contact support, then try again."
+            }
+            return "Our server returned a temporary error (Error 520). Please wait a moment and try again."
+        }
+        if raw.contains("Status Code: 5") {
+            return "Our server is temporarily unavailable. Please try again in a moment."
+        }
+        return error.localizedDescription
+    }
+
+    private func clearUnfinishedSignInSession() async {
+        try? await supabase.auth.signOut(scope: .local)
+        activeUserID = nil
+        hasConfirmedRemoteProfileRow = false
+        hasPendingRemoteSync = false
+    }
+
     func uploadProfilePhoto(_ data: Data) {
-        UserDefaults.standard.set(data, forKey: "profileImageData")
+        UserDefaults.standard.set(data, forKey: Self.profileImageDataKey)
+        if let activeID = activeUserID?.uuidString.lowercased() {
+            UserDefaults.standard.set(activeID, forKey: Self.profileImageOwnerKey)
+            UserDefaults.standard.set(activeID, forKey: Self.profileImagePendingUploadKey)
+        }
         Task {
-            if let session = try? await supabase.auth.session {
-                _ = try? await SupabaseRepository.shared.uploadAvatar(data: data, userId: session.user.id)
+            guard let session = try? await supabase.auth.session else { return }
+            let uid = session.user.id.uuidString.lowercased()
+            UserDefaults.standard.set(uid, forKey: Self.profileImageOwnerKey)
+            UserDefaults.standard.set(uid, forKey: Self.profileImagePendingUploadKey)
+            do {
+                _ = try await SupabaseRepository.shared.uploadAvatar(data: data, userId: session.user.id)
+                if UserDefaults.standard.string(forKey: Self.profileImagePendingUploadKey) == uid {
+                    UserDefaults.standard.removeObject(forKey: Self.profileImagePendingUploadKey)
+                }
+            } catch {
+                print("⚠️ [SUPABASE] uploadProfilePhoto failed: \(error)")
             }
         }
     }
@@ -771,11 +807,51 @@ final class AppStateManager {
     func syncProfilePhotoToSupabaseIfNeeded() {
         Task {
             guard let session = try? await supabase.auth.session else { return }
+            await syncProfilePhotoIfNeeded(for: session.user.id)
+        }
+    }
 
-            if let localData = UserDefaults.standard.data(forKey: "profileImageData") {
-                _ = try? await SupabaseRepository.shared.uploadAvatar(data: localData, userId: session.user.id)
-            } else if let remoteData = await SupabaseRepository.shared.fetchAvatar(userId: session.user.id) {
-                UserDefaults.standard.set(remoteData, forKey: "profileImageData")
+    private func syncProfilePhotoIfNeeded(for userId: UUID) async {
+        let uid = userId.uuidString.lowercased()
+        let defaults = UserDefaults.standard
+        let owner = defaults.string(forKey: Self.profileImageOwnerKey)
+        let pendingOwner = defaults.string(forKey: Self.profileImagePendingUploadKey)
+
+        if pendingOwner == uid, let localData = defaults.data(forKey: Self.profileImageDataKey) {
+            do {
+                _ = try await SupabaseRepository.shared.uploadAvatar(data: localData, userId: userId)
+                if defaults.string(forKey: Self.profileImagePendingUploadKey) == uid {
+                    defaults.removeObject(forKey: Self.profileImagePendingUploadKey)
+                }
+            } catch {
+                print("⚠️ [SUPABASE] pending avatar upload failed: \(error)")
+            }
+            return
+        }
+
+        if let owner, owner != uid {
+            defaults.removeObject(forKey: Self.profileImageDataKey)
+            defaults.removeObject(forKey: Self.profileImageOwnerKey)
+        }
+
+        // Always check remote Storage so profile photo changes made on another device sync down.
+        if let remoteData = await SupabaseRepository.shared.fetchAvatar(userId: userId) {
+            if defaults.data(forKey: Self.profileImageDataKey) != remoteData {
+                defaults.set(remoteData, forKey: Self.profileImageDataKey)
+            }
+            defaults.set(uid, forKey: Self.profileImageOwnerKey)
+        } else if let localData = defaults.data(forKey: Self.profileImageDataKey),
+                  owner == nil || owner == uid {
+            // Remote has no avatar yet; upload the local photo once so other devices can fetch it.
+            defaults.set(uid, forKey: Self.profileImageOwnerKey)
+            do {
+                _ = try await SupabaseRepository.shared.uploadAvatar(data: localData, userId: userId)
+                if defaults.string(forKey: Self.profileImagePendingUploadKey) == uid {
+                    defaults.removeObject(forKey: Self.profileImagePendingUploadKey)
+                }
+            } catch {
+                defaults.set(uid, forKey: Self.profileImagePendingUploadKey)
+                print("⚠️ [SUPABASE] avatar migration upload failed: \(error)")
             }
         }
     }
@@ -807,7 +883,7 @@ final class AppStateManager {
             return true
             
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
             isAuthLoading = false
             return false
         }
@@ -867,7 +943,7 @@ final class AppStateManager {
         do {
             nonce = try Self.randomNonce()
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
             return
         }
         currentNonce = nonce
@@ -939,6 +1015,7 @@ final class AppStateManager {
                     preferredDisplayName: preferredName
                 )
                 if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                    await clearUnfinishedSignInSession()
                     authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
                     isAuthLoading = false
                     appleSignInDelegate = nil
@@ -970,7 +1047,7 @@ final class AppStateManager {
                 
             } catch {
                 print("AppStateManager: Supabase auth error: \(error.localizedDescription)")
-                authError = error.localizedDescription
+                authError = friendlyAuthErrorMessage(for: error)
             }
             
         case .failure(let error):
@@ -979,7 +1056,7 @@ final class AppStateManager {
             if (error as NSError).code == ASAuthorizationError.canceled.rawValue {
                 // Do nothing
             } else {
-                authError = error.localizedDescription
+                authError = friendlyAuthErrorMessage(for: error)
             }
         }
         
@@ -1011,6 +1088,7 @@ final class AppStateManager {
             
             let hydration = await hydrateAuthenticatedSession(session: session)
             if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                await clearUnfinishedSignInSession()
                 authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
                 isAuthLoading = false
                 return
@@ -1041,7 +1119,7 @@ final class AppStateManager {
             }
             
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
         }
         isAuthLoading = false
     }
@@ -1057,6 +1135,7 @@ final class AppStateManager {
             let session = try await supabase.auth.session
             let hydration = await hydrateAuthenticatedSession(session: session)
             if hydration.remoteFetchFailed && !hydration.hadSavedProfile {
+                await clearUnfinishedSignInSession()
                 authError = hydration.errorMessage ?? "Unable to fetch your account data. Please check your connection and try again."
                 isAuthLoading = false
                 return false
@@ -1090,7 +1169,7 @@ final class AppStateManager {
             isAuthLoading = false
             return true
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
             isAuthLoading = false
             return false
         }
@@ -1105,7 +1184,7 @@ final class AppStateManager {
             isAuthLoading = false
             return true
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
             isAuthLoading = false
             return false
         }
@@ -1119,7 +1198,7 @@ final class AppStateManager {
             isAuthLoading = false
             return true
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
             isAuthLoading = false
             return false
         }
@@ -1165,7 +1244,7 @@ final class AppStateManager {
             isAuthLoading = false
             return true
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
             isAuthLoading = false
             return false
         }
@@ -1176,9 +1255,27 @@ final class AppStateManager {
     /// whether the account already had a persisted profile on Supabase or locally.
     @discardableResult
     private func hydrateAuthenticatedSession(
-        session: Session,
+        session rawSession: Session,
         preferredDisplayName: String? = nil
     ) async -> AuthHydrationResult {
+        let cleanup = await SupabaseRepository.shared.clearLegacyAvatarMetadataIfNeeded(session: rawSession)
+        let session = cleanup.session
+        let stillHasLegacyAvatarMetadata = hasLegacyAvatarMetadata(session)
+        if let legacyAvatarData = cleanup.legacyAvatarData {
+            let uid = session.user.id.uuidString.lowercased()
+            let defaults = UserDefaults.standard
+            if defaults.data(forKey: Self.profileImageDataKey) == nil
+                || defaults.string(forKey: Self.profileImageOwnerKey) != uid {
+                defaults.set(legacyAvatarData, forKey: Self.profileImageDataKey)
+                defaults.set(uid, forKey: Self.profileImageOwnerKey)
+            }
+            if !stillHasLegacyAvatarMetadata {
+                Task {
+                    _ = try? await SupabaseRepository.shared.uploadAvatar(data: legacyAvatarData, userId: session.user.id)
+                }
+            }
+        }
+
         activeUserID = session.user.id
         let localCache = loadUserAccountCache(for: session.user.id)
         await SupabaseRepository.shared.ensureUserRecord(userId: session.user.id, email: session.user.email)
@@ -1286,7 +1383,9 @@ final class AppStateManager {
                 return AuthHydrationResult(
                     hadSavedProfile: hasRemoteOrCachedPlans,
                     remoteFetchFailed: !hasRemoteOrCachedPlans,
-                    errorMessage: remoteFetchError?.localizedDescription
+                    errorMessage: remoteFetchError.map {
+                        friendlyAuthErrorMessage(for: $0, hasOversizedMetadata: stillHasLegacyAvatarMetadata)
+                    }
                 )
             }
         }
@@ -1338,7 +1437,9 @@ final class AppStateManager {
         return AuthHydrationResult(
             hadSavedProfile: hadExistingSavedProfile,
             remoteFetchFailed: remoteFetchError != nil,
-            errorMessage: remoteFetchError?.localizedDescription
+            errorMessage: remoteFetchError.map {
+                friendlyAuthErrorMessage(for: $0, hasOversizedMetadata: stillHasLegacyAvatarMetadata)
+            }
         )
     }
 
@@ -1369,7 +1470,9 @@ final class AppStateManager {
             isGuest = false
             isAssessmentSkipped = false
             pendingGuestAssessment = nil
-            UserDefaults.standard.removeObject(forKey: "profileImageData")
+            UserDefaults.standard.removeObject(forKey: Self.profileImageDataKey)
+            UserDefaults.standard.removeObject(forKey: Self.profileImageOwnerKey)
+            UserDefaults.standard.removeObject(forKey: Self.profileImagePendingUploadKey)
             
             showDashboard = false
             showPostAuthOnboarding = false
@@ -1381,7 +1484,7 @@ final class AppStateManager {
             currentProfile = nil
             savedPlans = []
         } catch {
-            authError = error.localizedDescription
+            authError = friendlyAuthErrorMessage(for: error)
         }
     }
     
